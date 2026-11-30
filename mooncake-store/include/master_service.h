@@ -45,6 +45,7 @@
 #include "tenant/quota_policy.h"
 #include "types.h"
 #include "weight_store_manager.h"
+#include "ha/kv/master_meta_redis_store.h"
 #include "master_config.h"
 #include "object_metadata.h"
 #include "object_runtime_state.h"
@@ -1186,7 +1187,9 @@ class MasterService {
 
     void ClearInvalidHandles();
     // Caller owns master_state_mutex_ (shared) while metadata is swept.
-    void ClearInvalidHandlesLocked();
+    // Returns the first Redis mirror error: an entry that could not be
+    // converged keeps its replicas, so a retry can finish the sweep.
+    tl::expected<void, ErrorCode> ClearInvalidHandlesLocked();
     // Clear completed LOCAL_DISK replicas owned by exactly this client during
     // explicit unmount, even if its session still retains resources.
     void ClearLocalDiskHandlesOwnedBy(const UUID& owner);
@@ -1403,6 +1406,13 @@ class MasterService {
     tl::expected<void, ErrorCode> PersistStaleHandleCleanupForHA(
         const std::string& why, const TenantId& tenant_id,
         const std::string& key, ObjectMetadata& metadata,
+        const StaleHandleCleanupPlan& plan);
+    // Redis mirror counterpart: publishes the post-cleanup committed replica
+    // set (HDEL when it is empty) before the in-memory erase, so a failed
+    // round trip leaves memory untouched and can be retried.
+    tl::expected<void, ErrorCode> PersistStaleHandleCleanupForRedis(
+        const std::string& why, const TenantId& tenant_id,
+        const std::string& key, const ObjectMetadata& metadata,
         const StaleHandleCleanupPlan& plan);
     // Removes the object under HA with the oplog on: marks its completed
     // replicas removed and queues a REMOVE whose durable callback drops them,
@@ -2038,6 +2048,12 @@ class MasterService {
     // nullptr means cleanup is disabled
     HttpMetadataServer* http_metadata_server_{nullptr};
 
+    // Redis object-table mirror. Enabled only when
+    // MOONCAKE_ENABLE_REDIS_RECOVERY is on; meta_redis_ is then non-null.
+    bool redis_recovery_enabled_{false};
+    std::unique_ptr<MasterMetaRedisStore> meta_redis_;
+    static constexpr size_t kMetaRedisBuckets = 1024;
+
     // Remote HTTP metadata server URL, used when the metadata server is
     // deployed separately. Empty = no remote cleanup (co-located prefers the
     // pointer).
@@ -2318,6 +2334,38 @@ class MasterService {
     std::string SerializeMetadataForOpLogFromReplicaDescriptors(
         const ObjectMetadata& metadata,
         const std::vector<Replica::Descriptor>& replicas) const;
+
+    // ---- Redis object-table mirror (MOONCAKE_ENABLE_REDIS_RECOVERY) ----
+    // Construct meta_redis_ from the environment. No-op when the switch is off.
+    void InitMetaRedisFromEnvironment(const MasterServiceConfig& config);
+    // HSET one committed object's metadata from an explicit replica set. The
+    // caller supplies the post-state before mutating in-memory metadata, so a
+    // registration can be gated on Redis. No-op when the mirror is disabled.
+    tl::expected<void, ErrorCode> MirrorObjectStateToRedis(
+        const TenantId& tenant_id, const std::string& key,
+        const ObjectMetadata& metadata,
+        const std::vector<Replica::Descriptor>& committed);
+    // HDEL one object's mirror entry. Returns an error only on a Redis error.
+    tl::expected<void, ErrorCode> RemoveObjectFromRedis(
+        const TenantId& tenant_id, const std::string& key);
+    // HSET/HDEL one memory segment's `<cluster_id>:seg` entry. Return an error
+    // only on a Redis error; no-op when the mirror is disabled.
+    tl::expected<void, ErrorCode> MirrorSegmentToRedis(const Segment& segment);
+    tl::expected<void, ErrorCode> RemoveSegmentFromRedis(
+        std::string_view transport_endpoint);
+    // Write-ahead delete gate: HDEL before mutating in-memory state.
+    tl::expected<void, ErrorCode> RedisHDelGate(const TenantId& tenant_id,
+                                                const std::string& key);
+    // HDEL the mirror, then erase the object metadata. Returns an error on a
+    // Redis error without touching memory; no-op when the mirror is disabled.
+    tl::expected<void, ErrorCode> EraseObjectWithRedisGate(
+        MetadataAccessorRW& accessor, const TenantId& tenant_id,
+        const std::string& key);
+    // Stable Redis hash bucket for one object. The bucket does not affect
+    // correctness (the field carries the tenant and key), only distribution.
+    size_t MetaRedisBucket(const TenantId& tenant_id,
+                           const std::string& key) const;
+
     ErrorCode InitializeBatchOpLogWriter(std::shared_ptr<HaKvBackend> backend,
                                          bool require_fenced_writer);
     tl::expected<uint64_t, ErrorCode> AppendOpLogVisibleBeforeDurable(
