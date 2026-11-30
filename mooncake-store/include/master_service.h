@@ -2338,6 +2338,12 @@ class MasterService {
     // ---- Redis object-table mirror (MOONCAKE_ENABLE_REDIS_RECOVERY) ----
     // Construct meta_redis_ from the environment. No-op when the switch is off.
     void InitMetaRedisFromEnvironment(const MasterServiceConfig& config);
+    // HSET one object's mirror entry from the replicas currently COMPLETE.
+    // Used to converge a mirror that raced with an unlocked PutEnd write.
+    // No-op when the mirror is disabled.
+    tl::expected<void, ErrorCode> MirrorObjectToRedis(
+        const TenantId& tenant_id, const std::string& key,
+        const ObjectMetadata& metadata);
     // HSET one committed object's metadata from an explicit replica set. The
     // caller supplies the post-state before mutating in-memory metadata, so a
     // registration can be gated on Redis. No-op when the mirror is disabled.
@@ -2365,6 +2371,42 @@ class MasterService {
     // correctness (the field carries the tenant and key), only distribution.
     size_t MetaRedisBucket(const TenantId& tenant_id,
                            const std::string& key) const;
+
+    // Compact identity of the mirrored state, used to detect that in-memory
+    // metadata changed while the Redis write ran without the key lock.
+    struct MirrorFingerprint {
+        uint64_t lo{0};
+        uint64_t hi{0};
+        bool operator==(const MirrorFingerprint& other) const {
+            return lo == other.lo && hi == other.hi;
+        }
+    };
+    MirrorFingerprint FingerprintMetadata(const ObjectMetadata& metadata) const;
+
+    // PutEnd split: Redis disabled runs the original single-lock path
+    // unchanged, Redis enabled runs the memory-first two-write path.
+    auto PutEndOriginal(const UUID& client_id, const ObjectMeta& object_meta,
+                        const TenantId& tenant_id, ReplicaType replica_type)
+        -> tl::expected<void, ErrorCode>;
+    auto PutEndMirrorRedis(const UUID& client_id,
+                           const ObjectMeta& object_meta,
+                           const TenantId& tenant_id, ReplicaType replica_type)
+        -> tl::expected<void, ErrorCode>;
+    bool IsPutEndTargetReplica(const Replica& replica,
+                               ReplicaType replica_type) const;
+    // Shared validation: returns false when this is a completed retry that
+    // should be a no-op, and an error for missing/foreign/non-processing.
+    tl::expected<bool, ErrorCode> PreparePutEndLocked(
+        MetadataAccessorRW& accessor, const UUID& client_id,
+        const std::string& key, ReplicaType replica_type);
+    // Side effects after the committed replica set is final (and, on the
+    // mirrored path, after Redis holds it).
+    auto FinishPutEndLocked(
+        MetadataAccessorRW& accessor, const ObjectMeta& object_meta,
+        const TenantId& tenant_id, ReplicaType replica_type,
+        WeightStoreManager::ImportWriteGuard& import_write,
+        bool had_completed_replica, bool advanced_primary_write,
+        bool completed_pending_replica) -> tl::expected<void, ErrorCode>;
 
     ErrorCode InitializeBatchOpLogWriter(std::shared_ptr<HaKvBackend> backend,
                                          bool require_fenced_writer);

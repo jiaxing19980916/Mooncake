@@ -948,6 +948,15 @@ void MasterService::InitDfsAllocatorFromEnvironment(
         return;
     }
 
+    // The Redis metadata mirror carries a per-extent ledger only for the shard
+    // allocator. Bucket mode has immutable whole-bucket files and no recovery
+    // source, so reject it before any shard file is created.
+    if (redis_recovery_enabled_ && dfs_config.allocator_type == "bucket") {
+        LOG(FATAL) << "MOONCAKE_ENABLE_REDIS_RECOVERY supports only the shard "
+                      "DFS allocator; set MOONCAKE_DFS_ALLOCATOR=shard instead "
+                      "of bucket";
+    }
+
     if (recovery_enabled) {
         LOG(ERROR) << "Filesystem DFS cannot be enabled with snapshot or oplog "
                       "recovery until allocator state restoration is supported";
@@ -966,6 +975,10 @@ void MasterService::InitDfsAllocatorFromEnvironment(
         shard_allocator_ = allocator.get();
         dfs_allocator_ = std::move(allocator);
     }
+    // The allocator's ledger shares the object mirror's store: same
+    // connections, queue policy and fence epoch. Set before Init so the
+    // startup restore/stamp can use it.
+    dfs_allocator_->SetMetaRedisStore(meta_redis_.get());
     auto init_result = dfs_allocator_->Init(dfs_config);
     if (!init_result) {
         LOG(ERROR) << "Failed to initialize DFS allocator, error="
@@ -1009,6 +1022,11 @@ void MasterService::InitMetaRedisFromEnvironment(
     cfg.connstring = GetEnvString("MOONCAKE_META_REDIS_CONNSTRING");
     cfg.ns = cluster_id_;
     cfg.write_conns = GetEnvInt("MOONCAKE_META_REDIS_WRITE_CONNS", 0);
+    const int queue_wait_ms =
+        GetEnvInt("MOONCAKE_META_REDIS_QUEUE_WAIT_MS", 0);
+    if (queue_wait_ms > 0) {
+        cfg.queue_wait_ms = static_cast<size_t>(queue_wait_ms);
+    }
     cfg.num_buckets = kMetaRedisBuckets;
     if (cfg.connstring.empty()) {
         LOG(FATAL) << "MOONCAKE_META_REDIS_CONNSTRING must be set when "
@@ -1034,6 +1052,98 @@ size_t MasterService::MetaRedisBucket(const TenantId& tenant_id,
         hash *= 1099511628211ULL;
     }
     return static_cast<size_t>(hash % kMetaRedisBuckets);
+}
+
+MasterService::MirrorFingerprint MasterService::FingerprintMetadata(
+    const ObjectMetadata& metadata) const {
+    // Two FNV-1a accumulators over the serialized-equivalent state, minus the
+    // lease. The eviction/put paths compare this across an unlocked Redis write.
+    constexpr uint64_t kPrime = 1099511628211ULL;
+    uint64_t lo = 1469598103934665603ULL;
+    uint64_t hi = 14695981039346656037ULL;
+    auto mix = [&](uint64_t value) {
+        lo = (lo ^ value) * kPrime;
+        hi = (hi ^ (value + 0x9e3779b97f4a7c15ULL)) * kPrime;
+        hi ^= hi >> 31;
+    };
+    auto mix_str = [&](const std::string& text) {
+        mix(text.size());
+        size_t i = 0;
+        for (; i + sizeof(uint64_t) <= text.size(); i += sizeof(uint64_t)) {
+            uint64_t word = 0;
+            std::memcpy(&word, text.data() + i, sizeof(word));
+            mix(word);
+        }
+        uint64_t tail = 0;
+        for (size_t k = i; k < text.size(); ++k) {
+            tail |= static_cast<uint64_t>(
+                        static_cast<unsigned char>(text[k]))
+                    << (8 * (k - i));
+        }
+        if (i < text.size()) mix(tail);
+    };
+
+    mix(metadata.TotalLength());
+    mix(static_cast<uint64_t>(metadata.data_type));
+    mix(metadata.IsHardPinned() ? 1ULL : 0ULL);
+    mix(metadata.client_id.first);
+    mix(metadata.client_id.second);
+    mix_str(metadata.group_id);
+    mix_str(metadata.session_id);
+    mix_str(metadata.residency_affinity_id);
+    const auto checksum = metadata.GetPart(0).checksum();
+    mix(checksum.has_value() ? 1ULL : 0ULL);
+    if (checksum.has_value()) mix(*checksum);
+    const auto replicas = metadata.GetAllReplicas();
+    mix(replicas.size());
+    auto mix_buffer = [&](const AllocatedBuffer::Descriptor& buffer) {
+        mix(buffer.size_);
+        mix(static_cast<uint64_t>(buffer.buffer_address_));
+        mix_str(buffer.protocol_);
+        mix_str(buffer.transport_endpoint_);
+    };
+    for (const auto& replica : replicas) {
+        mix(replica.id());
+        mix(static_cast<uint64_t>(replica.type()));
+        mix(static_cast<uint64_t>(replica.status()));
+        mix(replica.get_refcnt());
+        const Replica::Descriptor desc = replica.get_descriptor();
+        if (desc.is_memory_replica()) {
+            mix_buffer(desc.get_memory_descriptor().buffer_descriptor);
+        } else if (desc.is_nof_replica()) {
+            mix_buffer(desc.get_nof_descriptor().buffer_descriptor);
+        } else if (desc.is_dfs_replica()) {
+            const auto& d = desc.get_dfs_descriptor();
+            mix(d.offset);
+            mix(static_cast<uint64_t>(d.shard_idx));
+            mix(d.object_size);
+            mix_str(d.file_path);
+        } else if (desc.is_disk_replica()) {
+            const auto& d = desc.get_disk_descriptor();
+            mix(d.object_size);
+            mix_str(d.file_path);
+        } else {
+            const auto& d = desc.get_local_disk_descriptor();
+            mix(d.client_id.first);
+            mix(d.client_id.second);
+            mix(d.object_size);
+            mix_str(d.transport_endpoint);
+        }
+    }
+    return {.lo = lo, .hi = hi};
+}
+
+tl::expected<void, ErrorCode> MasterService::MirrorObjectToRedis(
+    const TenantId& tenant_id, const std::string& key,
+    const ObjectMetadata& metadata) {
+    std::vector<Replica::Descriptor> committed;
+    committed.reserve(metadata.GetAllReplicas().size());
+    for (const auto& replica : metadata.GetAllReplicas()) {
+        if (replica.status() == ReplicaStatus::COMPLETE) {
+            committed.push_back(replica.get_descriptor());
+        }
+    }
+    return MirrorObjectStateToRedis(tenant_id, key, metadata, committed);
 }
 
 tl::expected<void, ErrorCode> MasterService::MirrorObjectStateToRedis(
@@ -5793,6 +5903,20 @@ auto MasterService::PutStart(const UUID& client_id, const std::string& key,
 auto MasterService::PutEnd(const UUID& client_id, const ObjectMeta& object_meta,
                            const TenantId& tenant_id, ReplicaType replica_type)
     -> tl::expected<void, ErrorCode> {
+    // Without the mirror the original single-lock path runs unchanged. With it
+    // the committed replicas and the DFS allocator ledger are written to Redis,
+    // and only then is the PutEnd allowed to succeed.
+    if (!meta_redis_ || !meta_redis_->Enabled()) {
+        return PutEndOriginal(client_id, object_meta, tenant_id, replica_type);
+    }
+    return PutEndMirrorRedis(client_id, object_meta, tenant_id, replica_type);
+}
+
+auto MasterService::PutEndOriginal(const UUID& client_id,
+                                   const ObjectMeta& object_meta,
+                                   const TenantId& tenant_id,
+                                   ReplicaType replica_type)
+    -> tl::expected<void, ErrorCode> {
     const auto& key = object_meta.key;
     std::shared_lock<std::shared_mutex> shared_lock(master_state_mutex_);
     const auto object_id = MakeObjectIdentityForRequest(key, tenant_id);
@@ -5886,16 +6010,14 @@ auto MasterService::PutEnd(const UUID& client_id, const ObjectMeta& object_meta,
         metadata.HasReplica([&is_target_replica](const Replica& replica) {
             return replica.is_processing() && is_target_replica(replica);
         });
-    std::vector<ReplicaID> target_ids;
     bool completed_pending_replica = false;
     metadata.VisitReplicas(
         [&is_target_replica](const Replica& replica) {
             return replica.is_processing() && is_target_replica(replica);
         },
-        [this, &key, &metadata, &target_ids,
-         &completed_pending_replica](Replica& replica) {
-            target_ids.push_back(replica.id());
-            if (metadata.PendingSoftPinOwnsReplica(replica.id())) {
+        [this, &key, &metadata, &completed_pending_replica](Replica& replica) {
+            if (replica.is_processing() &&
+                metadata.PendingSoftPinOwnsReplica(replica.id())) {
                 completed_pending_replica = true;
             }
             metadata.CommitSessionTag(replica.id());
@@ -5905,51 +6027,6 @@ auto MasterService::PutEnd(const UUID& client_id, const ObjectMeta& object_meta,
                 dfs_allocator_->UpdateAccess(key, desc);
             }
         });
-
-    // The Redis mirror is write-ahead: it holds the committed object before
-    // PutEnd reports success. The key lock is still held, so the mirrored
-    // state cannot change under it; on rejection or failure the in-memory
-    // commit is rolled back to PROCESSING and the caller retries.
-    if (!target_ids.empty() && meta_redis_ && meta_redis_->Enabled()) {
-        std::vector<Replica::Descriptor> committed;
-        committed.reserve(metadata.GetAllReplicas().size());
-        for (const auto& replica : metadata.GetAllReplicas()) {
-            committed.push_back(replica.get_descriptor());
-        }
-        auto mirror = MirrorObjectStateToRedis(object_id.tenant_id, key,
-                                               metadata, committed);
-        if (!mirror) {
-            const std::unordered_set<ReplicaID> target_set(target_ids.begin(),
-                                                           target_ids.end());
-            metadata.VisitReplicas(
-                [&target_set](const Replica& replica) {
-                    return replica.is_completed() &&
-                           target_set.contains(replica.id());
-                },
-                [](Replica& replica) { replica.mark_processing(); });
-            if (mirror.error() == ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS) {
-                // The queue was full: nothing reached Redis, so leave the
-                // existing mirror untouched and let the client retry PutEnd.
-                LOG(WARNING) << "PutEnd: Redis queue full, rejecting write, "
-                                "key="
-                             << key;
-                return tl::make_unexpected(
-                    ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
-            }
-            // HSET is atomic, but converge on absent so a failed put never
-            // leaves a committed mirror behind.
-            auto cleanup = RemoveObjectFromRedis(object_id.tenant_id, key);
-            if (!cleanup) {
-                LOG(WARNING) << "PutEnd: cleanup delete failed for key=" << key
-                             << ", err=" << static_cast<int>(cleanup.error());
-            }
-            MasterMetricManager::instance()
-                .inc_meta_redis_write_ahead_rollback();
-            LOG(ERROR) << "PutEnd: Redis write failed for key=" << key
-                       << ", rolled back memory commit";
-            return tl::make_unexpected(ErrorCode::PERSISTENT_FAIL);
-        }
-    }
 
     if (!had_completed_replica && completed_pending_replica &&
         metadata.HasReplica(&Replica::fn_is_completed)) {
@@ -6016,6 +6093,401 @@ auto MasterService::PutEnd(const UUID& client_id, const ObjectMeta& object_meta,
         import_write->Accept();
     }
     return {};
+}
+
+bool MasterService::IsPutEndTargetReplica(const Replica& replica,
+                                          ReplicaType replica_type) const {
+    if (replica_type == ReplicaType::ALL) {
+        return (replica.is_memory_replica() &&
+                !replica.has_invalid_mem_handle()) ||
+               (replica.is_nof_replica() &&
+                !replica.has_invalid_nof_handle()) ||
+               replica.is_dfs_replica();
+    }
+    if (replica_type == ReplicaType::MEMORY) {
+        return replica.is_memory_replica() &&
+               !replica.has_invalid_mem_handle();
+    }
+    if (replica_type == ReplicaType::NOF_SSD) {
+        return replica.is_nof_replica() &&
+               !replica.has_invalid_nof_handle();
+    }
+    return replica.type() == replica_type;
+}
+
+tl::expected<bool, ErrorCode> MasterService::PreparePutEndLocked(
+    MetadataAccessorRW& accessor, const UUID& client_id,
+    const std::string& key, ReplicaType replica_type) {
+    if (!accessor.Exists()) {
+        LOG(ERROR) << "PutEnd, key=" << key << ", error=object_not_found";
+        return tl::make_unexpected(ErrorCode::OBJECT_NOT_FOUND);
+    }
+    auto& metadata = accessor.Get();
+    if (client_id != metadata.client_id) {
+        LOG(ERROR) << "Illegal client " << client_id << " to PutEnd key " << key
+                   << ", was PutStart-ed by " << metadata.client_id;
+        return tl::make_unexpected(ErrorCode::ILLEGAL_CLIENT);
+    }
+    if (!accessor.InProcessing()) {
+        bool has_target_replica = false;
+        bool all_target_replicas_complete = true;
+        for (const auto& replica : metadata.GetAllReplicas()) {
+            if (!IsPutEndTargetReplica(replica, replica_type)) {
+                continue;
+            }
+            has_target_replica = true;
+            if (!replica.is_completed()) {
+                all_target_replicas_complete = false;
+                break;
+            }
+        }
+        if (has_target_replica && all_target_replicas_complete) {
+            return false;
+        }
+        LOG(ERROR) << "key=" << key << ", error=no_primary_write_in_progress";
+        return tl::make_unexpected(ErrorCode::INVALID_WRITE);
+    }
+    return true;
+}
+
+auto MasterService::FinishPutEndLocked(
+    MetadataAccessorRW& accessor, const ObjectMeta& object_meta,
+    const TenantId& tenant_id, ReplicaType replica_type,
+    WeightStoreManager::ImportWriteGuard& import_write,
+    bool had_completed_replica, bool advanced_primary_write,
+    bool completed_pending_replica) -> tl::expected<void, ErrorCode> {
+    const auto& key = object_meta.key;
+    const auto object_id = MakeObjectIdentityForRequest(key, tenant_id);
+    auto& metadata = accessor.Get();
+
+    if (!had_completed_replica && completed_pending_replica &&
+        metadata.HasReplica(&Replica::fn_is_completed)) {
+        const auto soft_pin_result =
+            metadata.CommitPendingSoftPin(std::chrono::system_clock::now());
+        ApplySoftPinEvaluation(metadata, soft_pin_result);
+    }
+
+    if (object_meta.object_checksum.has_value() ||
+        replica_type == ReplicaType::ALL ||
+        replica_type == ReplicaType::MEMORY ||
+        replica_type == ReplicaType::NOF_SSD) {
+        metadata.MutablePart(0).SetChecksum(object_meta.object_checksum);
+    }
+
+    if (replica_type != ReplicaType::DFS && enable_offload_ &&
+        !offload_on_evict_ && !metadata.HasReplica([](const Replica& replica) {
+            return replica.is_dfs_replica() && replica.is_processing();
+        })) {
+        auto& state = accessor.GetState();
+        // One marker covers every mirror pushed below, so the mirrors are
+        // collected before the marker is recorded.
+        std::optional<ReplicaID> source_id;
+        std::vector<UUID> mirror_clients;
+        metadata.VisitReplicas(
+            [](const Replica& replica) {
+                return replica.is_completed() && replica.is_memory_replica();
+            },
+            [this, &object_id, &source_id, &mirror_clients](Replica& replica) {
+                auto result =
+                    PushOffloadingQueue(object_id, replica, &mirror_clients);
+                if (result && !source_id.has_value()) {
+                    replica.inc_refcnt();
+                    source_id = replica.id();
+                }
+            });
+        if (source_id.has_value() && !state.offloading_task) {
+            state.offloading_task =
+                OffloadingTask{*source_id, std::chrono::system_clock::now(),
+                               std::move(mirror_clients)};
+        }
+    }
+
+    // If the object is completed, remove it from the processing set.
+    if (metadata.AllReplicas(&Replica::fn_is_completed) &&
+        accessor.InProcessing()) {
+        accessor.EraseFromProcessing();
+    }
+
+    SyncCacheTotalAccounting(metadata);
+    // TODO: add inc_nof_cache_nums() (ranhaojia)
+    metadata.GrantReadLease(std::chrono::milliseconds::zero());
+
+    if (enable_oplog_ && ordered_oplog_writer_) {
+        std::string payload = SerializeMetadataForOpLog(metadata);
+        auto result = AppendOpLogVisibleBeforeDurable(
+            OpType::PUT_END, object_id.tenant_id.value(), key, payload);
+        if (!result) {
+            LOG(WARNING) << "PutEnd: OpLog queue failed for key=" << key
+                         << ", err=" << static_cast<int>(result.error());
+        }
+    }
+    if (advanced_primary_write) {
+        import_write.Accept();
+    }
+    return {};
+}
+
+auto MasterService::PutEndMirrorRedis(const UUID& client_id,
+                                      const ObjectMeta& object_meta,
+                                      const TenantId& tenant_id,
+                                      ReplicaType replica_type)
+    -> tl::expected<void, ErrorCode> {
+    const auto& key = object_meta.key;
+    std::shared_lock<std::shared_mutex> shared_lock(master_state_mutex_);
+    const auto object_id = MakeObjectIdentityForRequest(key, tenant_id);
+    std::vector<ReplicaID> target_ids;
+    std::vector<std::pair<int, uint64_t>> dfs_allocs;
+    std::string payload;
+    size_t bucket = 0;
+    MirrorFingerprint committed_fp;
+    bool had_completed_replica = false;
+    bool advanced_primary_write = false;
+    bool completed_pending_replica = false;
+    std::optional<WeightStoreManager::ImportWriteGuard> import_write;
+
+    // Phase 1: commit memory first. Redis is allowed to lag behind a committed
+    // object; if it fails, Phase 3 rolls the target replicas back to PROCESSING.
+    {
+        MetadataAccessorRW accessor(this, object_id);
+        auto proceed =
+            PreparePutEndLocked(accessor, client_id, key, replica_type);
+        if (!proceed) return tl::make_unexpected(proceed.error());
+        if (!*proceed) return {};
+        auto& metadata = accessor.Get();
+
+        auto admission = weight_manager_.TrackImportWrite(
+            object_id.tenant_id, metadata.group_id);
+        if (!admission) {
+            return tl::make_unexpected(admission.error());
+        }
+        import_write.emplace(std::move(admission.value()));
+
+        had_completed_replica = metadata.HasReplica(&Replica::fn_is_completed);
+        advanced_primary_write = metadata.HasReplica(
+            [replica_type, this](const Replica& replica) {
+                return replica.is_processing() &&
+                       IsPutEndTargetReplica(replica, replica_type);
+            });
+        metadata.VisitReplicas(
+            [replica_type, this](const Replica& replica) {
+                return replica.is_processing() &&
+                       IsPutEndTargetReplica(replica, replica_type);
+            },
+            [this, &key, &metadata, &target_ids, &dfs_allocs,
+             &completed_pending_replica](Replica& replica) {
+                target_ids.push_back(replica.id());
+                if (metadata.PendingSoftPinOwnsReplica(replica.id())) {
+                    completed_pending_replica = true;
+                }
+                metadata.CommitSessionTag(replica.id());
+                replica.mark_complete();
+                if (replica.is_dfs_replica() && dfs_allocator_) {
+                    const auto& desc = replica.get_dfs_descriptor();
+                    dfs_allocator_->UpdateAccess(key, desc);
+                    dfs_allocs.emplace_back(desc.shard_idx, desc.offset);
+                }
+            });
+        if (target_ids.empty()) return {};
+        // Memory already holds COMPLETE replicas; the mirror writes that state.
+        payload = SerializeMetadataForOpLog(metadata);
+        bucket = MetaRedisBucket(object_id.tenant_id, key);
+        committed_fp = FingerprintMetadata(metadata);
+    }  // key lock released before Redis I/O
+
+    // Release the master-state lock too: the mirror write must not block
+    // mount/unmount/promotion. Phase 3 reacquires it and revalidates.
+    shared_lock.unlock();
+
+    // Phase 2: mirror the committed state without the key lock. The object
+    // metadata and every DFS allocator ledger record are one Redis pipeline,
+    // so a key costs one network round trip.
+    enum class MirrorOutcome { kOk, kRejected, kFailed };
+    const auto outcome_of = [](const tl::expected<bool, ErrorCode>& result) {
+        if (!result) {
+            return result.error() == ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS
+                       ? MirrorOutcome::kRejected
+                       : MirrorOutcome::kFailed;
+        }
+        return result.value() ? MirrorOutcome::kOk : MirrorOutcome::kFailed;
+    };
+    MirrorOutcome mirror_outcome = MirrorOutcome::kOk;
+    std::vector<MasterMetaRedisStore::HSetCmd> extra;
+    std::vector<std::pair<int, uint64_t>> dfs_persisted;
+    if (shard_allocator_ != nullptr && !dfs_allocs.empty()) {
+        extra.reserve(dfs_allocs.size());
+        dfs_persisted.reserve(dfs_allocs.size());
+        for (const auto& [shard_idx, offset] : dfs_allocs) {
+            MasterMetaRedisStore::HSetCmd cmd;
+            if (shard_allocator_->PrepareCommitRecord(
+                    shard_idx, offset, cmd.hash_key, cmd.field, cmd.value)) {
+                extra.push_back(std::move(cmd));
+                dfs_persisted.emplace_back(shard_idx, offset);
+                continue;
+            }
+            // Record vanished under the shard lock; keep the old semantics
+            // (CommitAllocation is a no-op success when it is gone).
+            auto commit = shard_allocator_->CommitAllocation(shard_idx, offset);
+            if (!commit || !commit.value()) {
+                mirror_outcome = outcome_of(commit);
+                break;
+            }
+            dfs_persisted.emplace_back(shard_idx, offset);
+        }
+    }
+    if (mirror_outcome == MirrorOutcome::kOk) {
+        if (extra.empty()) {
+            MasterMetricManager::instance().inc_meta_redis_mirror();
+            mirror_outcome = outcome_of(meta_redis_->PutObject(
+                bucket, object_id.tenant_id.value(), key, payload));
+        } else {
+            MasterMetricManager::instance().inc_meta_redis_mirror(
+                static_cast<int64_t>(extra.size() + 1));
+            mirror_outcome = outcome_of(meta_redis_->PutObjectAndHashes(
+                bucket, object_id.tenant_id.value(), key, payload, extra));
+        }
+    }
+    if (mirror_outcome == MirrorOutcome::kFailed) {
+        MasterMetricManager::instance().inc_meta_redis_mirror_fail();
+    }
+
+    auto uncommit_dfs_allocations = [&] {
+        for (const auto& [shard_idx, offset] : dfs_persisted) {
+            if (shard_allocator_ == nullptr) continue;
+            auto uncommit =
+                shard_allocator_->UncommitAllocation(shard_idx, offset);
+            if (!uncommit || !uncommit.value()) {
+                LOG(WARNING) << "PutEnd: DFS ledger uncommit failed, shard="
+                             << shard_idx << ", offset=" << offset
+                             << ", err="
+                             << (uncommit
+                                     ? static_cast<int>(ErrorCode::PERSISTENT_FAIL)
+                                     : static_cast<int>(uncommit.error()));
+            }
+        }
+    };
+
+    // Phase 3: reacquire the key lock and decide whether the memory commit can
+    // stand. A committed object whose mirror failed is rolled back to
+    // PROCESSING; a committed object whose mirror succeeded stays committed.
+    shared_lock.lock();
+    MetadataAccessorRW accessor(this, object_id);
+    if (!accessor.Exists()) {
+        uncommit_dfs_allocations();
+        if (mirror_outcome != MirrorOutcome::kRejected) {
+            auto cleanup = RemoveObjectFromRedis(object_id.tenant_id, key);
+            if (!cleanup) {
+                LOG(WARNING) << "PutEnd: cleanup delete failed for key=" << key
+                             << ", err=" << static_cast<int>(cleanup.error());
+            }
+        }
+        LOG(WARNING) << "PutEnd: object vanished during Redis write, key="
+                     << key;
+        return tl::make_unexpected(ErrorCode::OBJECT_NOT_FOUND);
+    }
+    auto& metadata = accessor.Get();
+    const std::unordered_set<ReplicaID> target_set(target_ids.begin(),
+                                                   target_ids.end());
+    bool targets_intact = (client_id == metadata.client_id);
+    if (targets_intact) {
+        size_t completed_targets = 0;
+        for (const auto& replica : metadata.GetAllReplicas()) {
+            if (target_set.contains(replica.id()) &&
+                replica.is_completed()) {
+                ++completed_targets;
+            }
+        }
+        targets_intact = completed_targets == target_ids.size();
+    }
+    const bool fp_intact =
+        targets_intact && FingerprintMetadata(metadata) == committed_fp;
+    auto rollback_targets = [&] {
+        metadata.VisitReplicas(
+            [&target_set](const Replica& replica) {
+                return replica.is_completed() &&
+                       target_set.contains(replica.id());
+            },
+            [](Replica& replica) { replica.mark_processing(); });
+        uncommit_dfs_allocations();
+    };
+
+    if (mirror_outcome != MirrorOutcome::kOk) {
+        if (targets_intact) {
+            rollback_targets();
+            if (mirror_outcome == MirrorOutcome::kRejected) {
+                // The queue was full: nothing reached Redis, so leave the
+                // existing mirror untouched and let the client retry PutEnd.
+                LOG(WARNING) << "PutEnd: Redis queue full, rejecting write, "
+                                "key="
+                             << key;
+                return tl::make_unexpected(
+                    ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
+            }
+            // The pipeline may have written the object before failing; converge
+            // on absent so the failed put leaves no committed mirror either.
+            auto cleanup = RemoveObjectFromRedis(object_id.tenant_id, key);
+            if (!cleanup) {
+                LOG(WARNING) << "PutEnd: cleanup delete failed for key=" << key
+                             << ", err=" << static_cast<int>(cleanup.error());
+            }
+            MasterMetricManager::instance()
+                .inc_meta_redis_write_ahead_rollback();
+            LOG(ERROR) << "PutEnd: Redis write failed for key=" << key
+                       << ", rolled back memory commit";
+            return tl::make_unexpected(ErrorCode::PERSISTENT_FAIL);
+        }
+        uncommit_dfs_allocations();
+        auto resync =
+            MirrorObjectToRedis(object_id.tenant_id, key, metadata);
+        if (!resync) {
+            LOG(WARNING) << "PutEnd: Redis re-mirror failed for key=" << key
+                         << ", err=" << static_cast<int>(resync.error())
+                         << ", mirror is stale until the next write or "
+                            "recovery";
+        }
+        MasterMetricManager::instance().inc_put_end_object_taken_over();
+        LOG(WARNING) << "PutEnd: object taken over during Redis write, key="
+                     << key;
+        return tl::make_unexpected(ErrorCode::ILLEGAL_CLIENT);
+    }
+    if (!targets_intact) {
+        uncommit_dfs_allocations();
+        auto resync =
+            MirrorObjectToRedis(object_id.tenant_id, key, metadata);
+        if (!resync) {
+            LOG(WARNING) << "PutEnd: Redis re-mirror failed for key=" << key
+                         << ", err=" << static_cast<int>(resync.error())
+                         << ", mirror is stale until the next write or "
+                            "recovery";
+        }
+        MasterMetricManager::instance().inc_put_end_object_taken_over();
+        LOG(WARNING) << "PutEnd: object taken over during Redis write, key="
+                     << key;
+        return tl::make_unexpected(ErrorCode::ILLEGAL_CLIENT);
+    }
+    if (!fp_intact) {
+        // The target replicas are still ours, but the mirror may describe an
+        // older state (for example a refcnt change from a read). Keep the
+        // memory commit and converge Redis on the current state.
+        auto resync =
+            MirrorObjectToRedis(object_id.tenant_id, key, metadata);
+        if (!resync) {
+            LOG(WARNING) << "PutEnd: Redis re-mirror failed for key=" << key
+                         << ", err=" << static_cast<int>(resync.error())
+                         << ", mirror is stale until the next write or "
+                            "recovery";
+        }
+        MasterMetricManager::instance().inc_put_end_metadata_changed();
+        LOG(WARNING) << "PutEnd: metadata changed during Redis write, key="
+                     << key;
+    }
+
+    if (!import_write) {
+        return tl::make_unexpected(ErrorCode::INTERNAL_ERROR);
+    }
+    return FinishPutEndLocked(accessor, object_meta, tenant_id, replica_type,
+                              *import_write, had_completed_replica,
+                              advanced_primary_write,
+                              completed_pending_replica);
 }
 
 auto MasterService::AddReplica(const UUID& client_id, const std::string& key,

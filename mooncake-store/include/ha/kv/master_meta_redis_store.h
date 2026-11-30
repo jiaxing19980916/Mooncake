@@ -71,6 +71,20 @@ class MasterMetaRedisStore {
     tl::expected<bool, ErrorCode> DelObject(size_t bucket,
                                             std::string_view tenant_id,
                                             std::string_view key);
+    // One extra hash write pipelined with the object mirror entry (e.g. a shard
+    // allocator ledger record), so a key costs one network round trip.
+    struct HSetCmd {
+        std::string hash_key;
+        std::string field;
+        std::string value;
+    };
+    // Write `extra` first and the object entry last: a pipeline that dies
+    // midway leaves at most orphan ledger records, never an object whose
+    // extents are missing. unexpected(UNAVAILABLE_IN_CURRENT_STATUS) means
+    // the batch was rejected by a full queue and nothing was written.
+    tl::expected<bool, ErrorCode> PutObjectAndHashes(
+        size_t bucket, std::string_view tenant_id, std::string_view key,
+        std::string_view payload, const std::vector<HSetCmd>& extra);
     // Returns true on success (or when disabled -> no-op), false on HSET
     // failure, so the caller can gate mount success on the segment being
     // mirrored (symmetric to PutObject's write-ahead gate).
@@ -78,6 +92,16 @@ class MasterMetaRedisStore {
     // Returns true on success (or when disabled -> no-op), false on HDEL
     // failure, so unmount can retry while the segment is still in memory.
     tl::expected<bool, ErrorCode> DelSegment(std::string_view transport_endpoint);
+    // Generic hash write primitives routed by `route` (an object bucket or a
+    // DFS shard index). The allocator ledger uses the same store instance as
+    // the object mirror, so both share connections, queue policy and fence.
+    tl::expected<bool, ErrorCode> HSet(size_t route, std::string_view hash_key,
+                                       std::string_view field,
+                                       std::string_view value);
+    tl::expected<bool, ErrorCode> HDel(size_t route, std::string_view hash_key,
+                                       std::string_view field);
+    // Key namespace (= cluster id).
+    const std::string& Namespace() const { return config_.ns; }
 
     // ---- key/field codec (public for unit tests) ----
     // field = hex4(tenant.size()) + tenant + key  (fixed-length prefix keeps it
@@ -123,6 +147,10 @@ class MasterMetaRedisStore {
               std::string_view value);
     bool HDel(ConnSlot& slot, std::string_view hash_key,
               std::string_view field);
+    bool DoPutObjectAndHashes(ConnSlot& slot, size_t bucket,
+                              std::string_view tenant_id, std::string_view key,
+                              std::string_view payload,
+                              const std::vector<HSetCmd>& extra);
 #endif
 
     Config config_;

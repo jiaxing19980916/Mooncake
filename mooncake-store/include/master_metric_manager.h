@@ -191,6 +191,12 @@ class MasterMetricManager {
     void inc_meta_redis_del_fail(int64_t val = 1) {
         meta_redis_del_fail_total_.inc(val);
     }
+    void inc_put_end_object_taken_over(int64_t val = 1) {
+        put_end_object_taken_over_total_.inc(val);
+    }
+    void inc_put_end_metadata_changed(int64_t val = 1) {
+        put_end_metadata_changed_total_.inc(val);
+    }
 
     // Operation Statistics (Counters)
     void inc_put_start_requests(int64_t val = 1);
@@ -699,6 +705,8 @@ class MasterMetricManager {
     ylt::metric::counter_t meta_redis_submit_rejected_total_;
     ylt::metric::counter_t meta_redis_del_total_;
     ylt::metric::counter_t meta_redis_del_fail_total_;
+    ylt::metric::counter_t put_end_object_taken_over_total_;
+    ylt::metric::counter_t put_end_metadata_changed_total_;
     ylt::metric::counter_t put_revoke_requests_;
     ylt::metric::counter_t put_revoke_failures_;
     ylt::metric::counter_t get_replica_list_requests_;
