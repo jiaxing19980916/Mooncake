@@ -367,6 +367,13 @@ struct RpcClientIoEnvironmentVariables {
     MC_DEFINE_ENV_VAR(int, MC_TE_RPC_CLIENT_IO_THREADS);
 };
 
+struct MasterMetaRedisEnvironmentVariables {
+    MC_DEFINE_ENV_VAR(bool, MOONCAKE_ENABLE_REDIS_RECOVERY);
+    MC_DEFINE_ENV_VAR(std::string, MOONCAKE_META_REDIS_CONNSTRING);
+    MC_DEFINE_ENV_VAR(int, MOONCAKE_META_REDIS_WRITE_CONNS);
+    MC_DEFINE_ENV_VAR(int, MOONCAKE_META_REDIS_QUEUE_WAIT_MS);
+};
+
 #undef MC_DEFINE_ENV_VAR
 
 }  // namespace mooncake

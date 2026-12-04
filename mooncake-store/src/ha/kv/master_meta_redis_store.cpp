@@ -1,0 +1,432 @@
+#include "ha/kv/master_meta_redis_store.h"
+
+#include "master_metric_manager.h"
+
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <exception>
+#include <unordered_map>
+#include <cstdio>
+#include <iomanip>
+#include <memory>
+#include <optional>
+#include <sstream>
+#include <thread>
+#include <unordered_set>
+#include <utility>
+
+#include <glog/logging.h>
+
+#ifdef STORE_USE_REDIS
+#include <hiredis/hiredis.h>
+#include <ylt/struct_pack.hpp>
+#endif
+
+namespace mooncake {
+
+MasterMetaRedisStore::MasterMetaRedisStore(Config config)
+    : config_(std::move(config)) {
+    if (config_.num_buckets == 0) config_.num_buckets = 1024;
+    // Stripe writes across >=1 connections. A value <=1 keeps the legacy single
+    // connection; a larger pool lets a sharded Redis handle writes to different
+    // buckets in parallel. conns_ is never empty, so slot 0 always exists for
+    // segment writes and sequential recovery.
+    const size_t n =
+        config_.write_conns > 0 ? static_cast<size_t>(config_.write_conns) : 1;
+    conns_.reserve(n);
+    for (size_t i = 0; i < n; ++i) {
+        conns_.push_back(std::make_unique<ConnSlot>());
+    }
+#ifdef STORE_USE_REDIS
+    if (Enabled()) {
+        for (auto& slot : conns_) {
+            slot->worker = std::thread([this, slot = slot.get()] {
+                ActorLoop(*slot);
+            });
+        }
+    }
+#endif
+}
+
+MasterMetaRedisStore::~MasterMetaRedisStore() {
+#ifdef STORE_USE_REDIS
+    for (auto& slot : conns_) {
+        {
+            std::lock_guard<std::mutex> lock(slot->mutex);
+            slot->stopping = true;
+        }
+        slot->work_cv.notify_all();
+        slot->space_cv.notify_all();
+    }
+    for (auto& slot : conns_) {
+        if (slot->worker.joinable()) slot->worker.join();
+    }
+#endif
+}
+
+#ifdef STORE_USE_REDIS
+tl::expected<bool, ErrorCode> MasterMetaRedisStore::Submit(
+    ConnSlot& slot, std::function<bool(ConnSlot&)> job) {
+    std::unique_lock<std::mutex> lock(slot.mutex);
+    if (slot.stopping) {
+        return tl::make_unexpected(
+            ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
+    }
+    const size_t limit = config_.queue_limit > 0 ? config_.queue_limit : 1;
+    if (slot.queue.size() >= limit) {
+        if (config_.queue_wait_ms > 0) {
+            slot.space_cv.wait_for(
+                lock, std::chrono::milliseconds(config_.queue_wait_ms),
+                [&slot, limit] {
+                    return slot.stopping || slot.queue.size() < limit;
+                });
+        }
+        if (slot.stopping) {
+            return tl::make_unexpected(
+                ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
+        }
+        if (slot.queue.size() >= limit) {
+            // Fail fast instead of blocking RPC workers behind a saturated
+            // connection: nothing was written, so the caller retries.
+            MasterMetricManager::instance().inc_meta_redis_submit_rejected();
+            LOG_EVERY_N(WARNING, 1000)
+                << "MetaRedis mirror queue full, rejecting write: limit="
+                << limit << ", queued=" << slot.queue.size();
+            return tl::make_unexpected(
+                ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
+        }
+    }
+    slot.queue.push_back(Job{std::move(job), std::promise<bool>()});
+    auto result = slot.queue.back().done.get_future();
+    slot.work_cv.notify_one();
+    lock.unlock();
+    return result.get();
+}
+
+void MasterMetaRedisStore::ActorLoop(ConnSlot& slot) {
+    while (true) {
+        Job job;
+        {
+            std::unique_lock<std::mutex> lock(slot.mutex);
+            slot.work_cv.wait(lock, [&slot] {
+                return slot.stopping || !slot.queue.empty();
+            });
+            if (slot.queue.empty()) {
+                if (slot.stopping) break;
+                continue;
+            }
+            job = std::move(slot.queue.front());
+            slot.queue.pop_front();
+            slot.space_cv.notify_one();
+        }
+        bool ok = false;
+        try {
+            if (job.run) ok = job.run(slot);
+        } catch (const std::exception& e) {
+            LOG(ERROR) << "MetaRedis actor job threw: " << e.what();
+        } catch (...) {
+            LOG(ERROR) << "MetaRedis actor job threw an unknown exception";
+        }
+        job.done.set_value(ok);
+    }
+}
+#endif
+
+// ---- key/field codec -------------------------------------------------------
+
+std::string MasterMetaRedisStore::EncodeField(std::string_view tenant_id,
+                                              std::string_view key) {
+    // Fixed 4-hex-digit tenant length prefix keeps the field binary-safe and
+    // collision-free for arbitrary key bytes. Tenant ids are short (<= 65535).
+    std::string out;
+    out.reserve(4 + tenant_id.size() + key.size());
+    char buf[5];
+    std::snprintf(buf, sizeof(buf), "%04zx",
+                  std::min<size_t>(tenant_id.size(), 0xFFFF));
+    out.append(buf, 4);
+    out.append(tenant_id.data(), tenant_id.size());
+    out.append(key.data(), key.size());
+    return out;
+}
+
+// ---- key builders ----------------------------------------------------------
+
+std::string MasterMetaRedisStore::FormatBucket(size_t bucket,
+                                               size_t num_buckets) {
+    const size_t max_idx = num_buckets == 0 ? 0 : num_buckets - 1;
+    const int width =
+        std::max<int>(2, static_cast<int>(std::to_string(max_idx).size()));
+    std::ostringstream oss;
+    oss << std::setw(width) << std::setfill('0') << bucket;
+    return oss.str();
+}
+
+std::string MasterMetaRedisStore::ObjHashPrefix() const {
+    const std::string prefix =
+        config_.ns.empty() ? std::string() : config_.ns + ":";
+    return prefix + "obj:";
+}
+
+std::string MasterMetaRedisStore::ObjHashKey(size_t bucket) const {
+    return ObjHashPrefix() + FormatBucket(bucket, config_.num_buckets);
+}
+
+std::string MasterMetaRedisStore::SegHashKey() const {
+    const std::string prefix =
+        config_.ns.empty() ? std::string() : config_.ns + ":";
+    return prefix + "seg";
+}
+
+// ---- write side ------------------------------------------------------------
+// Object writes (PutObject/DelObject) do the HSET/HDEL and return success/
+// failure (policy is the caller's); segment writes are fire-and-forget.
+
+#ifdef STORE_USE_REDIS
+bool MasterMetaRedisStore::EnsureConnectedLocked(ConnSlot& slot) {
+    if (slot.ctx != nullptr) return true;
+    auto conn = ha::common::redis::ConnectRedis(config_.connstring);
+    if (!conn) {
+        LOG(ERROR) << "MetaRedis: connect failed";
+        return false;
+    }
+    slot.ctx = std::move(conn.value());
+    return true;
+}
+
+bool MasterMetaRedisStore::HSet(ConnSlot& slot, std::string_view hash_key,
+                                std::string_view field,
+                                std::string_view value) {
+    if (!EnsureConnectedLocked(slot)) return false;
+    ha::common::redis::RedisReplyPtr reply(
+        static_cast<redisReply*>(redisCommand(
+            slot.ctx.get(), "HSET %b %b %b", hash_key.data(),
+            hash_key.size(), field.data(), field.size(), value.data(),
+            value.size())));
+    if (reply == nullptr || reply->type == REDIS_REPLY_ERROR) {
+        LOG(ERROR) << "MetaRedis HSET failed, key=" << hash_key
+                   << ", dropping connection for reconnect";
+        slot.ctx.reset();
+        return false;
+    }
+    return true;
+}
+
+tl::expected<bool, ErrorCode> MasterMetaRedisStore::PutObjectAndHashes(
+    size_t bucket, std::string_view tenant_id, std::string_view key,
+    std::string_view payload, const std::vector<HSetCmd>& extra) {
+    if (!Enabled()) return true;
+    ConnSlot& slot = SlotForBucket(bucket);
+    std::string owned_tenant(tenant_id);
+    std::string owned_key(key);
+    std::string owned_payload(payload);
+    std::vector<HSetCmd> owned_extra(extra);
+    return Submit(
+        slot,
+        [this, bucket, tenant = std::move(owned_tenant),
+         key = std::move(owned_key), payload = std::move(owned_payload),
+         extra = std::move(owned_extra)](ConnSlot& s) {
+            return DoPutObjectAndHashes(s, bucket, tenant, key, payload, extra);
+        });
+}
+
+bool MasterMetaRedisStore::DoPutObjectAndHashes(
+    ConnSlot& slot, size_t bucket, std::string_view tenant_id,
+    std::string_view key, std::string_view payload,
+    const std::vector<HSetCmd>& extra) {
+    if (!EnsureConnectedLocked(slot)) return false;
+    const std::string hash_key = ObjHashKey(bucket);
+    const std::string field = EncodeField(tenant_id, key);
+    // Ledger first, object last: a pipeline that dies midway leaves at most
+    // orphan oth records, never an object whose extents are missing.
+    size_t appended = 0;
+    bool ok = true;
+    for (const auto& cmd : extra) {
+        if (redisAppendCommand(slot.ctx.get(), "HSET %b %b %b",
+                               cmd.hash_key.data(), cmd.hash_key.size(),
+                               cmd.field.data(), cmd.field.size(),
+                               cmd.value.data(), cmd.value.size()) != REDIS_OK) {
+            ok = false;
+            break;
+        }
+        ++appended;
+    }
+    if (ok) {
+        if (redisAppendCommand(slot.ctx.get(), "HSET %b %b %b",
+                               hash_key.data(), hash_key.size(),
+                               field.data(), field.size(), payload.data(),
+                               payload.size()) == REDIS_OK) {
+            ++appended;
+        } else {
+            ok = false;
+        }
+    }
+    for (size_t i = 0; i < appended; ++i) {
+        redisReply* reply = nullptr;
+        if (redisGetReply(slot.ctx.get(), reinterpret_cast<void**>(&reply)) !=
+                REDIS_OK ||
+            reply == nullptr || reply->type == REDIS_REPLY_ERROR) {
+            ok = false;
+        }
+        if (reply != nullptr) freeReplyObject(reply);
+    }
+    if (!ok) {
+        LOG(ERROR) << "MetaRedis pipelined HSET failed, key=" << hash_key
+                   << ", extra=" << extra.size()
+                   << ", dropping connection for reconnect";
+        slot.ctx.reset();
+    }
+    return ok;
+}
+
+bool MasterMetaRedisStore::HDel(ConnSlot& slot, std::string_view hash_key,
+                                std::string_view field) {
+    if (!EnsureConnectedLocked(slot)) return false;
+    ha::common::redis::RedisReplyPtr reply(
+        static_cast<redisReply*>(redisCommand(slot.ctx.get(), "HDEL %b %b",
+                                              hash_key.data(), hash_key.size(),
+                                              field.data(), field.size())));
+    if (reply == nullptr || reply->type == REDIS_REPLY_ERROR) {
+        LOG(ERROR) << "MetaRedis HDEL failed, key=" << hash_key
+                   << ", dropping connection for reconnect";
+        slot.ctx.reset();
+        return false;
+    }
+    return true;
+}
+
+tl::expected<bool, ErrorCode> MasterMetaRedisStore::PutObject(
+    size_t bucket, std::string_view tenant_id, std::string_view key,
+    std::string_view value) {
+    if (!Enabled()) return true;
+    ConnSlot& slot = SlotForBucket(bucket);
+    std::string hash_key = ObjHashKey(bucket);
+    std::string field = EncodeField(tenant_id, key);
+    std::string owned_value(value);
+    auto result = Submit(slot, [this, hash_key = std::move(hash_key),
+                                field = std::move(field),
+                                value = std::move(owned_value)](ConnSlot& s) {
+        return HSet(s, hash_key, field, value);
+    });
+    if (!result) return tl::make_unexpected(result.error());
+    return result.value();
+}
+
+tl::expected<bool, ErrorCode> MasterMetaRedisStore::DelObject(
+    size_t bucket, std::string_view tenant_id, std::string_view key) {
+    if (!Enabled()) return true;
+    ConnSlot& slot = SlotForBucket(bucket);
+    std::string hash_key = ObjHashKey(bucket);
+    std::string field = EncodeField(tenant_id, key);
+    auto result = Submit(slot, [this, hash_key = std::move(hash_key),
+                                field = std::move(field)](ConnSlot& s) {
+        return HDel(s, hash_key, field);
+    });
+    if (!result) return tl::make_unexpected(result.error());
+    return result.value();
+}
+
+tl::expected<bool, ErrorCode> MasterMetaRedisStore::PutSegment(
+    const StandbySegmentInfo& segment) {
+    if (!Enabled()) return true;
+    const std::string hash_key = SegHashKey();
+    const auto bytes = struct_pack::serialize(segment);
+    std::string value(reinterpret_cast<const char*>(bytes.data()),
+                      bytes.size());
+    std::string field = segment.transport_endpoint;
+    // Segments have no bucket; route them all to slot 0 so repeated writes of
+    // the same endpoint stay ordered on one actor.
+    ConnSlot& slot = *conns_[0];
+    auto result = Submit(slot, [this, hash_key, field = std::move(field),
+                                value = std::move(value)](ConnSlot& s) {
+        return HSet(s, hash_key, field, value);
+    });
+    if (!result) return tl::make_unexpected(result.error());
+    return result.value();
+}
+
+tl::expected<bool, ErrorCode> MasterMetaRedisStore::DelSegment(
+    std::string_view transport_endpoint) {
+    if (!Enabled()) return true;
+    const std::string hash_key = SegHashKey();
+    std::string field(transport_endpoint);
+    ConnSlot& slot = *conns_[0];
+    auto result = Submit(slot, [this, hash_key, field = std::move(field)](
+                                   ConnSlot& s) {
+        return HDel(s, hash_key, field);
+    });
+    if (!result) return tl::make_unexpected(result.error());
+    return result.value();
+}
+
+tl::expected<bool, ErrorCode> MasterMetaRedisStore::HSet(
+    size_t route, std::string_view hash_key, std::string_view field,
+    std::string_view value) {
+    if (!Enabled()) return true;
+    ConnSlot& slot = SlotForBucket(route);
+    std::string owned_key(hash_key);
+    std::string owned_field(field);
+    std::string owned_value(value);
+    return Submit(slot, [this, hash_key = std::move(owned_key),
+                         field = std::move(owned_field),
+                         value = std::move(owned_value)](ConnSlot& s) {
+        return HSet(s, hash_key, field, value);
+    });
+}
+
+tl::expected<bool, ErrorCode> MasterMetaRedisStore::HDel(
+    size_t route, std::string_view hash_key, std::string_view field) {
+    if (!Enabled()) return true;
+    ConnSlot& slot = SlotForBucket(route);
+    std::string owned_key(hash_key);
+    std::string owned_field(field);
+    return Submit(slot, [this, hash_key = std::move(owned_key),
+                         field = std::move(owned_field)](ConnSlot& s) {
+        return HDel(s, hash_key, field);
+    });
+}
+
+#else  // STORE_USE_REDIS
+
+// Stubs for builds without hiredis. Writes are no-ops that report success so
+// the master runs normally.
+
+tl::expected<bool, ErrorCode> MasterMetaRedisStore::PutObject(
+    size_t, std::string_view, std::string_view, std::string_view) {
+    return true;
+}
+
+tl::expected<bool, ErrorCode> MasterMetaRedisStore::DelObject(
+    size_t, std::string_view, std::string_view) {
+    return true;
+}
+
+tl::expected<bool, ErrorCode> MasterMetaRedisStore::PutObjectAndHashes(
+    size_t, std::string_view, std::string_view, std::string_view,
+    const std::vector<HSetCmd>&) {
+    return true;
+}
+
+tl::expected<bool, ErrorCode> MasterMetaRedisStore::PutSegment(
+    const StandbySegmentInfo&) {
+    return true;
+}
+
+tl::expected<bool, ErrorCode> MasterMetaRedisStore::DelSegment(
+    std::string_view) {
+    return true;
+}
+
+tl::expected<bool, ErrorCode> MasterMetaRedisStore::HSet(
+    size_t, std::string_view, std::string_view, std::string_view) {
+    return true;
+}
+
+tl::expected<bool, ErrorCode> MasterMetaRedisStore::HDel(
+    size_t, std::string_view, std::string_view) {
+    return true;
+}
+
+#endif  // STORE_USE_REDIS
+
+}  // namespace mooncake
