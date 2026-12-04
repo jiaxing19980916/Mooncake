@@ -12,6 +12,7 @@
 #include <utility>
 
 #include "config/distributed_storage_config.h"
+#include "ha/common/redis/redis_fence.h"
 #include "ha/kv/master_meta_redis_store.h"
 #include "storage/distributed/fs_adapter.h"
 #include "storage/distributed/posix_fs_adapter.h"
@@ -177,6 +178,10 @@ tl::expected<void, ErrorCode> ShardAllocator::Init(
     // Redis is the cross-failover truth for extents. Restore before serving;
     // corrupt/overlapping data aborts startup rather than serving a partial map.
     if (redis_enabled_) {
+        if (!StampShardEpochs()) {
+            LOG(ERROR) << "DFS allocator failed to stamp the leader epoch";
+            return tl::make_unexpected(ErrorCode::PERSISTENT_FAIL);
+        }
         auto restore = RestoreFromRedis();
         if (!restore) {
             LOG(ERROR) << "DFS allocator failed to restore from Redis, error="
@@ -224,6 +229,13 @@ tl::expected<int, ErrorCode> ShardAllocator::ExpandShards(int target_count) {
                 return tl::make_unexpected(shard.error());
             }
             ready->push_back(std::move(*shard));
+        }
+        // New shard hashes must carry the current epoch before they can take
+        // writes; fail the expansion (and keep the old topology) otherwise.
+        if (!StampShardEpochRange(static_cast<int>(current->size()),
+                                  target_count)) {
+            CleanupCreatedFiles(created_files);
+            return tl::make_unexpected(ErrorCode::PERSISTENT_FAIL);
         }
         published_shards_.push_back(std::move(ready));
         shards_.store(published_shards_.back().get(),
@@ -917,6 +929,26 @@ tl::expected<bool, ErrorCode> ShardAllocator::RedisRemoveAlloc(
     return meta_redis_->HDel(static_cast<size_t>(shard_idx), hash_key, field);
 }
 
+bool ShardAllocator::StampShardEpochs() {
+    return StampShardEpochRange(0, GetShardCount());
+}
+
+bool ShardAllocator::StampShardEpochRange(int begin, int end) {
+    if (!redis_enabled_) return true;
+    std::vector<std::string> hashes;
+    hashes.reserve(static_cast<size_t>(end - begin));
+    for (int i = begin; i < end; ++i) {
+        hashes.push_back(ShardHashKey(i));
+    }
+    auto stamped = meta_redis_->StampLeaderEpoch(hashes);
+    if (!stamped) {
+        LOG(ERROR) << "DFS redis epoch stamp failed, shards=[" << begin << ","
+                   << end << "), error=" << static_cast<int>(stamped.error());
+        return false;
+    }
+    return true;
+}
+
 tl::expected<void, ErrorCode> ShardAllocator::RestoreFromRedis() {
     if (!redis_enabled_) return {};
 #ifndef STORE_USE_REDIS
@@ -983,6 +1015,10 @@ tl::expected<uint64_t, ErrorCode> ShardAllocator::RestoreOneHash(
         for (size_t i = 0; i + 1 < kv->elements; i += 2) {
             redisReply* f = kv->element[i];
             redisReply* v = kv->element[i + 1];
+            if (std::string_view(f->str, f->len) ==
+                ha::common::redis::kFenceField) {
+                continue;
+            }
             uint64_t alloc_offset = 0;
             try {
                 alloc_offset = std::stoull(std::string(f->str, f->len));
