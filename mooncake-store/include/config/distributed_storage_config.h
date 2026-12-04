@@ -24,6 +24,8 @@ struct DistributedStorageConfig {
     std::chrono::seconds eviction_check_interval{5};
     std::string object_storage_config_path;
 
+    // Parallelism of the startup ledger restore scan (0/1 = sequential).
+    int redis_pscan_shards = 0;
     bool UsesObjectStorage() const {
         return fs_adapter_type == "oss" || fs_adapter_type == "s3" ||
                fs_adapter_type == "kvcs-lowlevel";
