@@ -31,6 +31,7 @@ class MasterMetaRedisStore {
     struct Config {
         std::string connstring;     // empty => store disabled
         std::string ns;             // key namespace, = cluster_id
+        int pscan_shards = 0;       // >1 => concurrent PSCAN recovery
         size_t num_buckets = 1024;  // MUST match MasterService shard count
         // Number of Redis connections writes are striped across (keyed by
         // object bucket). <=1 => a single connection (legacy behavior). >1 lets
@@ -100,17 +101,27 @@ class MasterMetaRedisStore {
                                        std::string_view value);
     tl::expected<bool, ErrorCode> HDel(size_t route, std::string_view hash_key,
                                        std::string_view field);
-    // Key namespace (= cluster id).
+    // Key namespace (= cluster id) and connection string; the allocator's
+    // startup restore scan uses the same store settings.
     const std::string& Namespace() const { return config_.ns; }
+    const std::string& Connstring() const { return config_.connstring; }
+
+    // ---- read side (leader promotion) ----
+    tl::expected<std::vector<StandbyObjectEntry>, ErrorCode> RecoverObjects();
+    tl::expected<std::vector<StandbySegmentInfo>, ErrorCode> RecoverSegments();
 
     // ---- key/field codec (public for unit tests) ----
     // field = hex4(tenant.size()) + tenant + key  (fixed-length prefix keeps it
     // binary-safe and collision-free for arbitrary key bytes).
     static std::string EncodeField(std::string_view tenant_id,
                                    std::string_view key);
+    static bool DecodeField(std::string_view field, std::string& tenant_id,
+                            std::string& key);
     std::string ObjHashPrefix() const;             // "<ns>:obj:"
     std::string ObjHashKey(size_t bucket) const;   // "<ns>:obj:<bucket>"
     std::string SegHashKey() const;                // "<ns>:seg"
+    int ParseBucketFromHashKey(std::string_view hash_key) const;
+
    private:
     static std::string FormatBucket(size_t bucket, size_t num_buckets);
 
@@ -151,6 +162,11 @@ class MasterMetaRedisStore {
                               std::string_view tenant_id, std::string_view key,
                               std::string_view payload,
                               const std::vector<HSetCmd>& extra);
+    tl::expected<std::vector<StandbyObjectEntry>, ErrorCode>
+    RecoverObjectsConcurrent(int num_pshards);
+    tl::expected<uint64_t, ErrorCode> RecoverOneObjectHash(
+        redisContext* ctx, const std::string& hash_key,
+        std::vector<StandbyObjectEntry>& out);
 #endif
 
     Config config_;

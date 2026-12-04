@@ -34,23 +34,62 @@ MasterMetaRedisStore MakeStore(const std::string& ns, size_t num_buckets) {
     return MasterMetaRedisStore(std::move(cfg));
 }
 
-TEST(MasterMetaRedisStoreCodec, EncodeFieldIsLengthPrefixed) {
+TEST(MasterMetaRedisStoreCodec, EncodeDecodeRoundTrip) {
+    struct Case {
+        std::string tenant;
+        std::string key;
+    };
     const std::string binary_key = std::string("k\x00:\x01/end", 8);
-    EXPECT_EQ(MasterMetaRedisStore::EncodeField("default", "simple/key"),
-              std::string("0007defaultsimple/key"));
-    EXPECT_EQ(MasterMetaRedisStore::EncodeField("", "empty-tenant-key"),
-              std::string("0000empty-tenant-key"));
-    EXPECT_EQ(MasterMetaRedisStore::EncodeField("tenant-1", ""),
-              std::string("0008tenant-1"));
-    EXPECT_EQ(MasterMetaRedisStore::EncodeField("t", binary_key),
-              std::string("0001t") + binary_key);
+    const Case cases[] = {
+        {"default", "simple/key"},
+        {"", "empty-tenant-key"},
+        {"tenant-1", ""},
+        {"t", binary_key},          // key with embedded NUL and ':'
+        {"tenant:with:colons", "a:b:c"},
+    };
+    for (const auto& c : cases) {
+        const std::string field =
+            MasterMetaRedisStore::EncodeField(c.tenant, c.key);
+        std::string tenant_out;
+        std::string key_out;
+        ASSERT_TRUE(MasterMetaRedisStore::DecodeField(field, tenant_out,
+                                                      key_out))
+            << "tenant=" << c.tenant;
+        EXPECT_EQ(tenant_out, c.tenant);
+        EXPECT_EQ(key_out, c.key);
+    }
 }
 
-TEST(MasterMetaRedisStoreKeys, ObjHashKeyUsesFixedWidth) {
+TEST(MasterMetaRedisStoreCodec, DecodeRejectsShortField) {
+    std::string tenant_out;
+    std::string key_out;
+    EXPECT_FALSE(MasterMetaRedisStore::DecodeField("abc", tenant_out, key_out));
+    // 4-hex length says 5 bytes of tenant but only 2 remain.
+    EXPECT_FALSE(
+        MasterMetaRedisStore::DecodeField("0005ab", tenant_out, key_out));
+    // Non-hex length prefix.
+    EXPECT_FALSE(
+        MasterMetaRedisStore::DecodeField("zzzzkey", tenant_out, key_out));
+}
+
+TEST(MasterMetaRedisStoreKeys, ObjHashKeyRoundTripsThroughParse) {
     auto store = MakeStore("mc1", 1024);
     EXPECT_EQ(store.ObjHashPrefix(), "mc1:obj:");
-    EXPECT_EQ(store.ObjHashKey(7), "mc1:obj:0007");
+    EXPECT_EQ(store.ObjHashKey(7), "mc1:obj:0007");  // width 4 for 1024 buckets
     EXPECT_EQ(store.ObjHashKey(1023), "mc1:obj:1023");
+    for (size_t b : {size_t{0}, size_t{7}, size_t{512}, size_t{1023}}) {
+        EXPECT_EQ(store.ParseBucketFromHashKey(store.ObjHashKey(b)),
+                  static_cast<int>(b));
+    }
+}
+
+TEST(MasterMetaRedisStoreKeys, ParseRejectsForeignAndOutOfRange) {
+    auto store = MakeStore("mc1", 1024);
+    EXPECT_EQ(store.ParseBucketFromHashKey("mc1:seg"), -1);
+    EXPECT_EQ(store.ParseBucketFromHashKey("other:obj:0007"), -1);
+    EXPECT_EQ(store.ParseBucketFromHashKey("mc1:obj:"), -1);
+    EXPECT_EQ(store.ParseBucketFromHashKey("mc1:obj:abcd"), -1);
+    EXPECT_EQ(store.ParseBucketFromHashKey("mc1:obj:1024"), -1);  // >= num_buckets
 }
 
 TEST(MasterMetaRedisStoreKeys, EmptyNamespaceOmitsPrefix) {
@@ -58,6 +97,7 @@ TEST(MasterMetaRedisStoreKeys, EmptyNamespaceOmitsPrefix) {
     EXPECT_EQ(store.ObjHashPrefix(), "obj:");
     EXPECT_EQ(store.ObjHashKey(3), "obj:0003");
     EXPECT_EQ(store.SegHashKey(), "seg");
+    EXPECT_EQ(store.ParseBucketFromHashKey("obj:0003"), 3);
 }
 
 TEST(MasterMetaRedisStoreKeys, SegHashKeyIsNamespaced) {
