@@ -15,6 +15,7 @@
 namespace mooncake {
 
 struct DistributedStorageConfig;
+class MasterMetaRedisStore;
 
 enum class DfsAllocatorType {
     SHARD,
@@ -56,6 +57,10 @@ class DfsAllocatorInterface {
     virtual DfsAllocatorType Type() const = 0;
     virtual tl::expected<void, ErrorCode> Init(
         const DistributedStorageConfig& config) = 0;
+    // Injected by the master before Init(): the allocator ledger shares the
+    // object mirror's Redis store (connections, queue policy, fence epoch).
+    // Default no-op for allocators that keep no ledger.
+    virtual void SetMetaRedisStore(MasterMetaRedisStore* /*store*/) {}
     virtual bool IsInitialized() const = 0;
 
     virtual tl::expected<DistributedFSDescriptor, ErrorCode> Allocate(

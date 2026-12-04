@@ -17,6 +17,7 @@
 
 #include "offset_allocator/offset_allocator.h"
 #include "replica.h"
+#include "ha/common/redis/redis_connection.h"
 #include "storage/distributed/fs_adapter.h"
 #include "storage/distributed/dfs_allocator_interface.h"
 #include "types.h"
@@ -112,6 +113,22 @@ class ShardAllocator final : public DfsAllocatorInterface {
     uint64_t GetTotalCapacity() const override;
     uint64_t GetFileCount() const override;
 
+    // ===== Redis persistence of offset_to_handle (single writer: master) =====
+    // Builds one oth:<shard> record without Redis so PutEnd can pipeline it
+    // with the object metadata in one round trip. Returns false when the
+    // allocation is no longer present under the shard lock.
+    bool PrepareCommitRecord(int shard_idx, uint64_t alloc_offset,
+                             std::string& hash_key, std::string& field,
+                             std::string& value) const;
+    // HSET one allocation record. True on success/no-op, false on a Redis
+    // error; unexpected(UNAVAILABLE_IN_CURRENT_STATUS) when the write queue is
+    // full (nothing written, retryable).
+    tl::expected<bool, ErrorCode> CommitAllocation(int shard_idx,
+                                                   uint64_t alloc_offset);
+    // HDEL one allocation record, used by PutEnd rollback.
+    tl::expected<bool, ErrorCode> UncommitAllocation(int shard_idx,
+                                                     uint64_t alloc_offset);
+
     static std::string FormatShardIdx(int idx, int shard_count);
 
    private:
@@ -127,7 +144,12 @@ class ShardAllocator final : public DfsAllocatorInterface {
             std::string key;
             std::shared_ptr<OffsetAllocationHandle> handle;
             uint64_t bytes = 0;
+            uint64_t object_size = 0;  // original value length for Redis
             bool eviction_prepared = false;
+            // Set while Free() HDELs the ledger outside the shard locks. The
+            // extent stays allocated (so the offset cannot be reused) and is
+            // skipped by UpdateAccess / eviction / a second Free.
+            bool free_prepared = false;
         };
 
         std::shared_mutex handle_mutex;
@@ -180,6 +202,15 @@ class ShardAllocator final : public DfsAllocatorInterface {
                                   PendingEviction& pending);
     uint64_t AlignSize(uint64_t size) const;
 
+    // ===== Redis ledger helpers =====
+    std::string ShardHashPrefix() const;
+    std::string ShardHashKey(int shard_idx) const;
+    tl::expected<bool, ErrorCode> RedisPersistRecord(
+        int shard_idx, const std::string& hash_key, const std::string& field,
+        const std::string& value);
+    tl::expected<bool, ErrorCode> RedisRemoveAlloc(int shard_idx,
+                                                   uint64_t alloc_offset);
+
     std::string mount_path_;
     uint64_t shard_capacity_ = 0;
     uint64_t alignment_ = 4096;
@@ -200,6 +231,17 @@ class ShardAllocator final : public DfsAllocatorInterface {
     std::chrono::seconds eviction_check_interval_{5};
     std::atomic<bool> initialized_{false};
     std::array<std::mutex, kNumKeyStripes> key_stripes_;
+
+    // Injected by the master before Init(): the ledger shares the object
+    // mirror's Redis store, its connection pool/queue policy and its fence.
+    void SetMetaRedisStore(MasterMetaRedisStore* store) override {
+        meta_redis_ = store;
+    }
+
+    MasterMetaRedisStore* meta_redis_{nullptr};
+    bool redis_enabled_ = false;
+    // Sanitised store namespace used for the `<ns>:oth:<shard>` keys.
+    std::string redis_namespace_;
 };
 
 }  // namespace mooncake
