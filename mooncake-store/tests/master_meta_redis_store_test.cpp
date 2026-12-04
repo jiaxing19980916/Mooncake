@@ -122,6 +122,8 @@ TEST(MasterMetaRedisStoreLive, ConcurrentActorsKeepEveryWrite) {
     cfg.num_buckets = 64;
     cfg.write_conns = 4;
     MasterMetaRedisStore store(std::move(cfg));
+    // The store only serves the metadata backup, which always fences writes.
+    ASSERT_TRUE(store.StartLeaderEpoch());
 
     constexpr int kThreads = 8;
     constexpr int kKeysPerThread = 200;
@@ -211,6 +213,79 @@ TEST(MasterMetaRedisStoreQueue, RejectsInsteadOfBlockingWhenFull) {
     // The store destructor joins the actor after its command timeout.
     ::close(server);
     unsetenv("MC_REDIS_COMMAND_TIMEOUT_MS");
+}
+
+// A stale leader must not be able to mutate the mirror after a newer leader
+// has claimed the epoch. This is the fencing guarantee that prevents a frozen
+// leader's late PutEnd / client-expiry deletes from poisoning Redis.
+TEST(MasterMetaRedisStoreLive, LeaderEpochFencesStaleWriter) {
+    const char* connstring = std::getenv("MOONCAKE_META_REDIS_TEST_CONNSTRING");
+    if (connstring == nullptr || *connstring == '\0') {
+        GTEST_SKIP() << "MOONCAKE_META_REDIS_TEST_CONNSTRING is not set";
+    }
+    const std::string ns = "fence-smoke-" +
+                           std::to_string(std::chrono::system_clock::now()
+                                              .time_since_epoch()
+                                              .count());
+    auto make_store = [&]() {
+        MasterMetaRedisStore::Config cfg;
+        cfg.connstring = connstring;
+        cfg.ns = ns;
+        cfg.num_buckets = 32;
+        cfg.write_conns = 2;
+        return std::make_unique<MasterMetaRedisStore>(std::move(cfg));
+    };
+    auto stale = make_store();
+    auto fresh = make_store();
+    ASSERT_TRUE(stale->StartLeaderEpoch());
+    ASSERT_TRUE(fresh->StartLeaderEpoch());
+    ASSERT_LT(stale->Epoch(), fresh->Epoch());
+
+    const std::string tenant = "default";
+    const std::string key = "fenced-key";
+    // The write APIs report a lost fence as a successful call carrying a
+    // `false` result, so the value has to be checked, not has_value().
+    auto stale_put = stale->PutObject(0, tenant, key, "stale");
+    ASSERT_TRUE(stale_put.has_value());
+    EXPECT_FALSE(*stale_put);
+    EXPECT_TRUE(stale->FenceLost());
+    auto fresh_put = fresh->PutObject(0, tenant, key, "fresh");
+    ASSERT_TRUE(fresh_put.has_value());
+    EXPECT_TRUE(*fresh_put);
+
+    auto stale_del = stale->DelObject(0, tenant, key);
+    ASSERT_TRUE(stale_del.has_value());
+    EXPECT_FALSE(*stale_del);
+    auto fresh_del = fresh->DelObject(0, tenant, key);
+    ASSERT_TRUE(fresh_del.has_value());
+    EXPECT_TRUE(*fresh_del);
+
+    StandbySegmentInfo seg;
+    seg.segment_name = "fence-segment";
+    seg.transport_endpoint = "fence-segment:1";
+    seg.capacity = 4096;
+    seg.is_memory_segment = true;
+    auto stale_put_seg = stale->PutSegment(seg);
+    ASSERT_TRUE(stale_put_seg.has_value());
+    EXPECT_FALSE(*stale_put_seg);
+    auto fresh_put_seg = fresh->PutSegment(seg);
+    ASSERT_TRUE(fresh_put_seg.has_value());
+    EXPECT_TRUE(*fresh_put_seg);
+    {
+        auto recovered = fresh->RecoverSegments();
+        ASSERT_TRUE(recovered.has_value());
+        ASSERT_EQ(recovered->size(), 1u);
+        EXPECT_EQ((*recovered)[0].transport_endpoint, seg.transport_endpoint);
+    }
+    auto stale_del_seg = stale->DelSegment(seg.transport_endpoint);
+    ASSERT_TRUE(stale_del_seg.has_value());
+    EXPECT_FALSE(*stale_del_seg);
+    auto fresh_del_seg = fresh->DelSegment(seg.transport_endpoint);
+    ASSERT_TRUE(fresh_del_seg.has_value());
+    EXPECT_TRUE(*fresh_del_seg);
+    auto empty = fresh->RecoverSegments();
+    ASSERT_TRUE(empty.has_value());
+    EXPECT_TRUE(empty->empty());
 }
 
 }  // namespace

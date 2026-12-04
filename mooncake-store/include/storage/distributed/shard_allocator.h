@@ -210,6 +210,10 @@ class ShardAllocator final : public DfsAllocatorInterface {
         const std::string& value);
     tl::expected<bool, ErrorCode> RedisRemoveAlloc(int shard_idx,
                                                    uint64_t alloc_offset);
+    // Stamp the leader epoch into every shard hash before restoring/serving.
+    bool StampShardEpochs();
+    // Stamp a range of shard hashes (new shards after expansion).
+    bool StampShardEpochRange(int begin, int end);
     // Rebuild every shard's allocator + offset_to_handle from Redis. Called
     // once from Init(); corrupt/overlapping data aborts startup.
     tl::expected<void, ErrorCode> RestoreFromRedis();

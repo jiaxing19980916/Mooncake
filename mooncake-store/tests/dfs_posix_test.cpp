@@ -2845,6 +2845,8 @@ TEST(ShardAllocatorTest, LedgerSharesMirrorStore) {
     store_config.num_buckets = 1024;
     store_config.write_conns = 4;
     MasterMetaRedisStore store(std::move(store_config));
+    // The store always fences writes; claim the epoch before the ledger starts.
+    ASSERT_TRUE(store.StartLeaderEpoch());
 
     ShardAllocator allocator;
     // SetMetaRedisStore is public on the interface but private on the concrete

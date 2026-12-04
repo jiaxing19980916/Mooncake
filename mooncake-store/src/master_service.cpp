@@ -1047,6 +1047,13 @@ void MasterService::InitMetaRedisFromEnvironment(
               << ", pscan_shards=" << cfg.pscan_shards
               << ", write_conns=" << cfg.write_conns;
     meta_redis_ = std::make_unique<MasterMetaRedisStore>(std::move(cfg));
+    // Fence every mirror hash before serving. Without this, a leader that
+    // resumes after a freeze can still mutate Redis until its lease monitor
+    // notices the loss (stale deletes / ghost PutEnd).
+    if (!meta_redis_->StartLeaderEpoch()) {
+        LOG(FATAL) << "Meta redis failed to claim the leader epoch; refusing to "
+                      "serve without fencing";
+    }
 }
 
 void MasterService::RecoverFromMetaRedis() {
