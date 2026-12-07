@@ -3371,6 +3371,76 @@ TEST_F(MasterServiceTest, BatchEvictShrinksSparseMetadataMaps) {
     EXPECT_LT(buckets_after, buckets_before / 2);
 }
 
+// The batched eviction mirror must leave Redis describing exactly the
+// post-eviction state: the hard-pinned survivor is recovered by a fresh
+// service, every evicted key is gone.
+TEST_F(MasterServiceTest, MetaRedisBatchEvictionKeepsMirrorInSync) {
+    const char* connstring = std::getenv("MOONCAKE_META_REDIS_TEST_CONNSTRING");
+    if (connstring == nullptr || *connstring == '\0') {
+        GTEST_SKIP() << "MOONCAKE_META_REDIS_TEST_CONNSTRING is not set";
+    }
+    const std::string cluster_id =
+        "batch-evict-" +
+        std::to_string(std::chrono::system_clock::now()
+                           .time_since_epoch()
+                           .count());
+    ScopedEnvVar enable_recovery("MOONCAKE_ENABLE_REDIS_RECOVERY", "1");
+    ScopedEnvVar redis_conn("MOONCAKE_META_REDIS_CONNSTRING", connstring);
+    ScopedEnvVar redis_conns("MOONCAKE_META_REDIS_WRITE_CONNS", "2");
+    ScopedEnvVar mirror_mode("MOONCAKE_EVICT_MIRROR_MODE", "batch");
+    ScopedEnvVar mirror_batch("MOONCAKE_EVICT_MIRROR_BATCH", "8");
+    ScopedEnvVar mirror_flush("MOONCAKE_EVICT_MIRROR_FLUSH_THREADS", "2");
+    ScopedEnvVar mirror_wait("MOONCAKE_EVICT_MIRROR_QUEUE_WAIT_MS", "50");
+
+    auto config =
+        MasterServiceConfig::builder().set_default_kv_lease_ttl(0).build();
+    config.cluster_id = cluster_id;
+    auto service = std::make_unique<MasterService>(config);
+    const UUID client_id = generate_uuid();
+    auto segment = MakeSegment("batch_evict_segment");
+    ASSERT_TRUE(service->MountSegment(segment, client_id));
+
+    ReplicateConfig replicate;
+    replicate.replica_num = 1;
+    std::vector<std::string> keys;
+    constexpr int kObjects = 32;
+    for (int i = 0; i < kObjects; ++i) {
+        std::string key = "batch-evict-key-" + std::to_string(i);
+        replicate.with_hard_pin = (i == 0);
+        ASSERT_TRUE(service
+                        ->PutStart(client_id, key, TenantId::Default(), 1024,
+                                   replicate)
+                        .has_value());
+        ASSERT_TRUE(service
+                        ->PutEnd(client_id, key, TenantId::Default(),
+                                 ReplicaType::MEMORY)
+                        .has_value());
+        keys.push_back(std::move(key));
+    }
+    MasterServiceTestPeer(*service).RunBatchEvictForTesting(1.0, 1.0);
+    // The deferred completion, not Apply, does the memory release: poll until
+    // only the hard-pinned key still holds metadata.
+    const auto mirror_deadline =
+        std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    while (service->GetKeyCount() != 1 &&
+           std::chrono::steady_clock::now() < mirror_deadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    EXPECT_EQ(service->GetKeyCount(), 1u)
+        << "only the hard-pinned key should still hold memory";
+
+    auto recovered = std::make_unique<MasterService>(config);
+    ASSERT_TRUE(recovered->ReMountSegment({segment}, client_id));
+    auto pinned = recovered->ExistKey(keys.front(), TenantId::Default());
+    ASSERT_TRUE(pinned.has_value());
+    EXPECT_TRUE(*pinned) << "hard-pinned key must survive eviction";
+    for (size_t i = 1; i < keys.size(); ++i) {
+        auto exists = recovered->ExistKey(keys[i], TenantId::Default());
+        ASSERT_TRUE(exists.has_value());
+        EXPECT_FALSE(*exists) << "evicted key resurrected: " << keys[i];
+    }
+}
+
 TEST_F(MasterServiceTest, BatchEvictCountsARoundOnlyWhenItHadSomethingToDo) {
     // Zero lease TTL so the committed object is immediately evictable.
     auto service_config =

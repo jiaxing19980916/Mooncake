@@ -16,6 +16,7 @@
 #include <thread>
 #include <vector>
 
+#include "eviction/mirror_batcher.h"
 #include "ha/kv/master_meta_redis_store.h"
 
 namespace mooncake {
@@ -171,6 +172,127 @@ TEST(MasterMetaRedisStoreLive, ConcurrentActorsKeepEveryWrite) {
 // A saturated write queue must reject new mirror writes instead of blocking
 // the caller forever. A listener that accepts but never replies keeps the
 // actor's first command blocked, so the queue fills deterministically.
+// The batched eviction path sends one fenced pipeline per write route. A
+// stale leader must see every mutation in the batch rejected, exactly like the
+// single-object path.
+TEST(MasterMetaRedisStoreLive, ApplyBatchHonorsFence) {
+    const char* connstring = std::getenv("MOONCAKE_META_REDIS_TEST_CONNSTRING");
+    if (connstring == nullptr || *connstring == '\0') {
+        GTEST_SKIP() << "MOONCAKE_META_REDIS_TEST_CONNSTRING is not set";
+    }
+    const std::string ns = "batch-live-" +
+                           std::to_string(std::chrono::system_clock::now()
+                                              .time_since_epoch()
+                                              .count());
+    auto make_store = [&]() {
+        MasterMetaRedisStore::Config cfg;
+        cfg.connstring = connstring;
+        cfg.ns = ns;
+        cfg.num_buckets = 32;
+        cfg.write_conns = 2;
+        return std::make_unique<MasterMetaRedisStore>(std::move(cfg));
+    };
+    auto stale = make_store();
+    auto fresh = make_store();
+    ASSERT_TRUE(stale->StartLeaderEpoch());
+    ASSERT_TRUE(fresh->StartLeaderEpoch());
+
+    auto batch = [&](const std::string& suffix) {
+        std::vector<eviction::BatchMutation> mutations;
+        for (int i = 0; i < 4; ++i) {
+            eviction::BatchMutation mutation;
+            mutation.hash_key = stale->ObjHashKey(3);
+            mutation.field = MasterMetaRedisStore::EncodeField(
+                "default", "k-" + suffix + "-" + std::to_string(i));
+            mutation.value = "payload-" + suffix;
+            mutations.push_back(std::move(mutation));
+        }
+        eviction::BatchMutation del;
+        del.is_delete = true;
+        del.hash_key = stale->ObjHashKey(3);
+        del.field = MasterMetaRedisStore::EncodeField("default",
+                                                      "gone-" + suffix);
+        mutations.push_back(std::move(del));
+        return mutations;
+    };
+
+    const size_t route = 3 % stale->RouteCount();
+    ASSERT_LT(route, stale->RouteCount());
+    auto stale_results = stale->ApplyBatch(route, batch("stale"));
+    ASSERT_TRUE(stale_results.has_value());
+    EXPECT_EQ(stale_results->size(), 5u);
+    for (auto result : *stale_results) {
+        EXPECT_EQ(result, eviction::BatchOpResult::kFailed);
+    }
+    EXPECT_TRUE(stale->FenceLost());
+
+    auto fresh_results = fresh->ApplyBatch(3 % fresh->RouteCount(),
+                                           batch("fresh"));
+    ASSERT_TRUE(fresh_results.has_value());
+    EXPECT_EQ(fresh_results->size(), 5u);
+    for (auto result : *fresh_results) {
+        EXPECT_EQ(result, eviction::BatchOpResult::kApplied);
+    }
+}
+
+// A batched eviction mutation only overwrites the state it captured. A live
+// writer that already published a newer value makes it a skipped no-op, so an
+// asynchronous eviction can never clobber a PutEnd that landed meanwhile.
+TEST(MasterMetaRedisStoreLive, ApplyBatchCompareAndSetKeepsLiveValue) {
+    const char* connstring = std::getenv("MOONCAKE_META_REDIS_TEST_CONNSTRING");
+    if (connstring == nullptr || *connstring == '\0') {
+        GTEST_SKIP() << "MOONCAKE_META_REDIS_TEST_CONNSTRING is not set";
+    }
+    MasterMetaRedisStore::Config cfg;
+    cfg.connstring = connstring;
+    cfg.ns = "batch-cas-" +
+             std::to_string(std::chrono::system_clock::now()
+                                .time_since_epoch()
+                                .count());
+    cfg.num_buckets = 8;
+    cfg.write_conns = 1;
+    MasterMetaRedisStore store(std::move(cfg));
+    ASSERT_TRUE(store.StartLeaderEpoch());
+
+    const std::string tenant = "default";
+    const std::string key = "cas-key";
+    constexpr size_t kBucket = 3;
+    const size_t route = kBucket % store.RouteCount();
+    const std::string field = MasterMetaRedisStore::EncodeField(tenant, key);
+    auto put = [&](std::string_view value) {
+        ASSERT_TRUE(
+            store.PutObject(kBucket, tenant, key, value).value());
+    };
+    auto mutate = [&](bool is_delete, std::string_view expect,
+                      std::string_view value) {
+        eviction::BatchMutation mutation;
+        mutation.hash_key = store.ObjHashKey(kBucket);
+        mutation.field = field;
+        mutation.is_delete = is_delete;
+        mutation.has_expect = true;
+        mutation.expect_value = expect;
+        mutation.value = value;
+        return store.ApplyBatch(route, {mutation});
+    };
+
+    put("v1");
+    // Matching expectation: the eviction applies.
+    auto applied = mutate(false, "v1", "v2");
+    ASSERT_TRUE(applied.has_value());
+    ASSERT_EQ(applied->size(), 1u);
+    EXPECT_EQ((*applied)[0], eviction::BatchOpResult::kApplied);
+
+    // Stale expectation (a live writer moved the field to v2): skipped.
+    auto skipped = mutate(false, "v1", "v3");
+    ASSERT_TRUE(skipped.has_value());
+    EXPECT_EQ((*skipped)[0], eviction::BatchOpResult::kSkipped);
+
+    // Delete with the current expectation applies.
+    auto deleted = mutate(true, "v2", "");
+    ASSERT_TRUE(deleted.has_value());
+    EXPECT_EQ((*deleted)[0], eviction::BatchOpResult::kApplied);
+}
+
 TEST(MasterMetaRedisStoreQueue, RejectsInsteadOfBlockingWhenFull) {
     const int server = ::socket(AF_INET, SOCK_STREAM, 0);
     ASSERT_GE(server, 0);

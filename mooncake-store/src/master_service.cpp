@@ -94,6 +94,7 @@ uint64_t SaturatingMultiply(uint64_t lhs, uint64_t rhs) {
 }
 
 using MetaRedisEnv = MasterMetaRedisEnvironmentVariables;
+using EvictMirrorEnv = EvictionMirrorEnvironmentVariables;
 
 // Decides whether PutStart may proceed with the replicas that were
 // actually allocated. Three deliberately different policies apply:
@@ -256,6 +257,31 @@ struct MasterService::MemoryEviction {
                     metadata, [&plan](const Replica& replica) {
                         return InPlan(plan, replica);
                     });
+                if (service_.evict_mirror_batcher_) {
+                    // Batch mode: enqueue the mirror mutation and keep the
+                    // memory for now. The flusher's completion re-locks this
+                    // key and releases the replicas once Redis has applied
+                    // them, so a slow round trip no longer holds the key.
+                    auto prepared = service_.PrepareEvictionStateToRedis(
+                        ns.id(), hold.key(), metadata, remaining, plan.release,
+                        hold.ref(), service_.FingerprintMetadata(metadata));
+                    if (!prepared) {
+                        return tl::make_unexpected(prepared.error());
+                    }
+                    eviction::Effect effect;
+                    if (!prepared.value()) {
+                        // This key already has a mutation in flight; leave it
+                        // and let a later round collect the freed memory.
+                        effect.outcome = eviction::Outcome::kKept;
+                        return effect;
+                    }
+                    effect.released_bytes =
+                        metadata.TotalLength() * plan.release.size();
+                    effect.outcome = remaining.empty()
+                                         ? eviction::Outcome::kDropped
+                                         : eviction::Outcome::kDemoted;
+                    return effect;
+                }
                 if (!service_.MirrorObjectStateToRedis(ns.id(), hold.key(),
                                                        metadata, remaining)) {
                     return tl::make_unexpected(ErrorCode::PERSISTENT_FAIL);
@@ -1054,6 +1080,42 @@ void MasterService::InitMetaRedisFromEnvironment(
         LOG(FATAL) << "Meta redis failed to claim the leader epoch; refusing to "
                       "serve without fencing";
     }
+    // Opt-in batched eviction mirror. Default "sync" leaves the original
+    // per-object write-ahead path untouched.
+    const std::string evict_mode = Environ::ReadOr(
+        EvictMirrorEnv::MOONCAKE_EVICT_MIRROR_MODE, std::string("sync"));
+    if (evict_mode == "batch") {
+        eviction::MirrorBatcher::Config cfg;
+        cfg.batch_size = static_cast<size_t>(
+            std::max(1, Environ::ReadOr(EvictMirrorEnv::MOONCAKE_EVICT_MIRROR_BATCH,
+                                        static_cast<int>(cfg.batch_size))));
+        cfg.queue_limit = static_cast<size_t>(std::max(
+            1, Environ::ReadOr(EvictMirrorEnv::MOONCAKE_EVICT_MIRROR_QUEUE_LIMIT,
+                               static_cast<int>(cfg.queue_limit))));
+        cfg.queue_wait_ms = std::max(
+            0, Environ::ReadOr(EvictMirrorEnv::MOONCAKE_EVICT_MIRROR_QUEUE_WAIT_MS,
+                               cfg.queue_wait_ms));
+        cfg.flush_threads = std::max(
+            1, Environ::ReadOr(EvictMirrorEnv::MOONCAKE_EVICT_MIRROR_FLUSH_THREADS,
+                               cfg.flush_threads));
+        cfg.linger_us = std::max(
+            0, Environ::ReadOr(EvictMirrorEnv::MOONCAKE_EVICT_MIRROR_LINGER_US,
+                               cfg.linger_us));
+        cfg.routes = static_cast<size_t>(std::max(
+            1, Environ::ReadOr(EvictMirrorEnv::MOONCAKE_EVICT_MIRROR_ROUTES,
+                               static_cast<int>(cfg.routes))));
+        evict_mirror_batcher_ = std::make_unique<eviction::MirrorBatcher>(
+            meta_redis_.get(), cfg);
+        LOG(INFO) << "evict mirror batch ENABLED: batch=" << cfg.batch_size
+                  << ", queue_limit=" << cfg.queue_limit
+                  << ", queue_wait_ms=" << cfg.queue_wait_ms
+                  << ", flush_threads=" << cfg.flush_threads
+                  << ", linger_us=" << cfg.linger_us
+                  << ", routes=" << cfg.routes;
+    } else if (evict_mode != "sync") {
+        LOG(FATAL) << "MOONCAKE_EVICT_MIRROR_MODE must be sync or batch, got '"
+                   << evict_mode << "'";
+    }
 }
 
 void MasterService::RecoverFromMetaRedis() {
@@ -1247,6 +1309,133 @@ tl::expected<void, ErrorCode> MasterService::MirrorObjectStateToRedis(
     return {};
 }
 
+tl::expected<bool, ErrorCode> MasterService::PrepareEvictionStateToRedis(
+    const TenantId& tenant_id, const std::string& key,
+    const ObjectMetadata& metadata,
+    const std::vector<Replica::Descriptor>& remaining,
+    const std::vector<ReplicaID>& release_ids, const route::ObjectRef& ref,
+    MirrorFingerprint fingerprint) {
+    if (!meta_redis_ || !meta_redis_->Enabled() || !evict_mirror_batcher_) {
+        // Nothing to mirror; the caller then releases memory synchronously.
+        return true;
+    }
+    const std::string scoped_key = tenant_id.MakeScopedKey(key);
+    {
+        std::lock_guard<std::mutex> lock(evict_mirror_pending_mutex_);
+        if (!evict_mirror_pending_.insert(scoped_key).second) {
+            // Another mutation for this key is still waiting on its batch.
+            return false;
+        }
+    }
+
+    const size_t bucket = MetaRedisBucket(tenant_id, key);
+    eviction::BatchMutation mutation;
+    mutation.hash_key = meta_redis_->ObjHashKey(bucket);
+    mutation.field = MasterMetaRedisStore::EncodeField(tenant_id.value(), key);
+    mutation.is_delete = remaining.empty();
+    if (!mutation.is_delete) {
+        mutation.value =
+            SerializeMetadataForOpLogFromReplicaDescriptors(metadata, remaining);
+    }
+    // The Redis entry we judged must still be the one there: a PutEnd that
+    // landed between the enqueue and the batch already published a newer
+    // state, and then this eviction no longer describes memory.
+    mutation.has_expect = true;
+    std::vector<Replica::Descriptor> committed;
+    committed.reserve(metadata.GetAllReplicas().size());
+    for (const auto& replica : metadata.GetAllReplicas()) {
+        if (replica.status() == ReplicaStatus::COMPLETE) {
+            committed.push_back(replica.get_descriptor());
+        }
+    }
+    mutation.expect_value =
+        SerializeMetadataForOpLogFromReplicaDescriptors(metadata, committed);
+
+    const bool is_delete = mutation.is_delete;
+    auto done = [this, tenant_id, key, ref, fingerprint,
+                 release_ids = std::vector<ReplicaID>(release_ids),
+                 is_delete](eviction::BatchOpResult result) mutable {
+        if (result == eviction::BatchOpResult::kApplied) {
+            if (is_delete) {
+                MasterMetricManager::instance().inc_meta_redis_del();
+            } else {
+                MasterMetricManager::instance().inc_meta_redis_mirror();
+            }
+        } else if (result == eviction::BatchOpResult::kFailed) {
+            if (is_delete) {
+                MasterMetricManager::instance().inc_meta_redis_del_fail();
+            } else {
+                MasterMetricManager::instance().inc_meta_redis_mirror_fail();
+            }
+        }
+        CompleteDeferredEviction(tenant_id, key, ref, fingerprint,
+                                 std::move(release_ids), result);
+    };
+    auto submitted = evict_mirror_batcher_->Submit(
+        evict_mirror_batcher_->RouteForBucket(bucket), std::move(mutation),
+        std::move(done));
+    if (!submitted) {
+        // Backpressure: nothing was enqueued, so keep the memory and let the
+        // eviction round stop and retry with fresh candidates.
+        std::lock_guard<std::mutex> lock(evict_mirror_pending_mutex_);
+        evict_mirror_pending_.erase(scoped_key);
+        return tl::make_unexpected(submitted.error());
+    }
+    return true;
+}
+
+void MasterService::CompleteDeferredEviction(
+    const TenantId& tenant_id, const std::string& key,
+    const route::ObjectRef& ref, MirrorFingerprint fingerprint,
+    std::vector<ReplicaID> release_ids,
+    eviction::BatchOpResult result) {
+    {
+        std::lock_guard<std::mutex> lock(evict_mirror_pending_mutex_);
+        evict_mirror_pending_.erase(tenant_id.MakeScopedKey(key));
+    }
+    if (result != eviction::BatchOpResult::kApplied) {
+        // kSkipped: a live writer already published a newer state, which the
+        // memory reflects. kFailed: Redis kept the old state. Either way the
+        // replicas stay and a later eviction round decides again.
+        return;
+    }
+    std::vector<Replica> detached;
+    {
+        MetadataAccessorRW accessor(this, tenant_id, ref);
+        if (accessor.IsPublished()) {
+            ObjectMetadata& metadata = accessor.Get();
+            if (FingerprintMetadata(metadata) != fingerprint) {
+                // Memory changed without republishing (e.g. another cleanup
+                // path). Do not apply a stale decision; converge the mirror
+                // onto memory.
+                auto resynced = MirrorObjectToRedis(tenant_id, key, metadata);
+                if (!resynced) {
+                    LOG(WARNING)
+                        << "Eviction mirror resync failed for key=" << key
+                        << ", err=" << static_cast<int>(resynced.error());
+                }
+            } else {
+                const auto in_release = [&release_ids](const Replica& replica) {
+                    return std::find(release_ids.begin(), release_ids.end(),
+                                     replica.id()) != release_ids.end();
+                };
+                std::vector<ReplicaID> released_ids;
+                for (const auto& replica : metadata.GetAllReplicas()) {
+                    if (in_release(replica)) released_ids.push_back(replica.id());
+                }
+                detached =
+                    PopReplicasWithCacheTotalAccounting(metadata, in_release);
+                dynamic_replication_.RecordReplicaRemoval(metadata,
+                                                          released_ids);
+                if (!metadata.IsValid()) {
+                    accessor.Erase(EraseMode::kFull);
+                }
+            }
+        }
+    }
+    // `detached` is freed here, with the key lock released.
+}
+
 tl::expected<void, ErrorCode> MasterService::RemoveObjectFromRedis(
     const TenantId& tenant_id, const std::string& key) {
     if (!meta_redis_ || !meta_redis_->Enabled()) return {};
@@ -1367,6 +1556,10 @@ MasterService::~MasterService() {
     if (eviction_thread_.joinable()) {
         eviction_thread_.join();
     }
+    // Drain batch-mode eviction mirror completions while every member they
+    // reach is still alive: they re-lock keys, release replicas and may
+    // resync the mirror, which must not run during member destruction.
+    evict_mirror_batcher_.reset();
 #ifdef USE_NOF
     if (nof_heartbeat_thread_.joinable()) {
         nof_heartbeat_thread_.join();

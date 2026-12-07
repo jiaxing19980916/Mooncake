@@ -1,5 +1,7 @@
 #include "ha/kv/master_meta_redis_store.h"
 
+#include "eviction/mirror_batcher.h"
+
 #include "ha/common/redis/redis_fence.h"
 #include "master_metric_manager.h"
 
@@ -495,6 +497,121 @@ bool MasterMetaRedisStore::HDel(ConnSlot& slot, std::string_view hash_key,
         return false;
     }
     return ha::common::redis::IsFenceMatch(reply.get());
+}
+
+size_t MasterMetaRedisStore::RouteCount() const { return conns_.size(); }
+
+#ifdef STORE_USE_REDIS
+bool MasterMetaRedisStore::DoApplyBatch(
+    ConnSlot& slot, const std::vector<eviction::BatchMutation>& mutations,
+    std::vector<eviction::BatchOpResult>& results) {
+    results.assign(mutations.size(), eviction::BatchOpResult::kFailed);
+    if (!EnsureConnectedLocked(slot)) return false;
+    const std::string epoch = std::to_string(fence_epoch_);
+    size_t appended = 0;
+    for (const auto& mutation : mutations) {
+        static const char kEval[] = "EVAL";
+        static const char kOne[] = "1";
+        const char* script =
+            mutation.is_delete
+                ? (mutation.has_expect
+                       ? ha::common::redis::kFencedHDelCasScript
+                       : ha::common::redis::kFencedHDelScript)
+                : (mutation.has_expect
+                       ? ha::common::redis::kFencedHSetCasScript
+                       : ha::common::redis::kFencedHSetScript);
+        std::vector<const char*> argv = {
+            kEval, script, kOne, mutation.hash_key.data(), epoch.data(),
+            mutation.field.data()};
+        std::vector<size_t> argvlen = {
+            sizeof(kEval) - 1, std::strlen(script), sizeof(kOne) - 1,
+            mutation.hash_key.size(), epoch.size(), mutation.field.size()};
+        if (mutation.has_expect) {
+            argv.push_back(mutation.expect_value.data());
+            argvlen.push_back(mutation.expect_value.size());
+        }
+        if (!mutation.is_delete) {
+            argv.push_back(mutation.value.data());
+            argvlen.push_back(mutation.value.size());
+        }
+        if (redisAppendCommandArgv(slot.ctx.get(),
+                                   static_cast<int>(argv.size()), argv.data(),
+                                   argvlen.data()) != REDIS_OK) {
+            break;
+        }
+        ++appended;
+    }
+    bool all_ok = appended == mutations.size();
+    for (size_t i = 0; i < appended; ++i) {
+        redisReply* reply = nullptr;
+        if (redisGetReply(slot.ctx.get(), reinterpret_cast<void**>(&reply)) !=
+                REDIS_OK ||
+            reply == nullptr) {
+            if (reply != nullptr) freeReplyObject(reply);
+            all_ok = false;
+            break;
+        }
+        if (reply->type == REDIS_REPLY_ERROR) {
+            freeReplyObject(reply);
+            all_ok = false;
+            break;
+        }
+        if (ha::common::redis::IsFenceMismatch(reply)) {
+            fence_lost_.store(true, std::memory_order_relaxed);
+            LOG(ERROR) << "MetaRedis leader fence lost (batch), key="
+                       << mutations[i].hash_key;
+            results[i] = eviction::BatchOpResult::kFailed;
+        } else if (reply->type == REDIS_REPLY_INTEGER) {
+            if (reply->integer == 1) {
+                results[i] = eviction::BatchOpResult::kApplied;
+            } else if (reply->integer == 2) {
+                results[i] = eviction::BatchOpResult::kSkipped;
+            } else {
+                results[i] = eviction::BatchOpResult::kFailed;
+            }
+        } else if (ha::common::redis::IsFenceMatch(reply)) {
+            results[i] = eviction::BatchOpResult::kApplied;
+        } else {
+            results[i] = eviction::BatchOpResult::kFailed;
+        }
+        freeReplyObject(reply);
+    }
+    if (!all_ok) {
+        LOG(ERROR) << "MetaRedis batch pipeline failed, mutations="
+                   << mutations.size() << ", appended=" << appended
+                   << ", dropping connection for reconnect";
+        slot.ctx.reset();
+        results.assign(mutations.size(), eviction::BatchOpResult::kFailed);
+    }
+    return all_ok;
+}
+#endif  // STORE_USE_REDIS
+
+tl::expected<std::vector<eviction::BatchOpResult>, ErrorCode>
+MasterMetaRedisStore::ApplyBatch(
+    size_t route, const std::vector<eviction::BatchMutation>& mutations) {
+    if (!Enabled()) {
+        return std::vector<eviction::BatchOpResult>(
+            mutations.size(), eviction::BatchOpResult::kApplied);
+    }
+    if (route >= conns_.size())
+        return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
+#ifdef STORE_USE_REDIS
+    ConnSlot& slot = *conns_[route];
+    auto results = std::make_shared<std::vector<eviction::BatchOpResult>>(
+        mutations.size(), eviction::BatchOpResult::kFailed);
+    auto submitted = Submit(slot, [this, mutations, results](ConnSlot& s) {
+        return DoApplyBatch(s, mutations, *results);
+    });
+    if (!submitted) return tl::make_unexpected(submitted.error());
+    if (!submitted.value())
+        return tl::make_unexpected(ErrorCode::PERSISTENT_FAIL);
+    return *results;
+#else
+    (void)route;
+    return std::vector<eviction::BatchOpResult>(
+        mutations.size(), eviction::BatchOpResult::kFailed);
+#endif
 }
 
 tl::expected<bool, ErrorCode> MasterMetaRedisStore::PutObject(

@@ -376,6 +376,23 @@ struct MasterMetaRedisEnvironmentVariables {
     MC_DEFINE_ENV_VAR(int, MOONCAKE_META_REDIS_STALE_SEGMENT_GRACE_MS);
 };
 
+struct EvictionMirrorEnvironmentVariables {
+    // "sync" (default) keeps the per-object write-ahead mirror update; "batch"
+    // accumulates eviction mirror mutations in a bounded queue and flushes
+    // them as per-connection pipelines. The reclaimer still waits for its
+    // batch before releasing memory, so the write-ahead ordering is preserved.
+    MC_DEFINE_ENV_VAR(std::string, MOONCAKE_EVICT_MIRROR_MODE);
+    MC_DEFINE_ENV_VAR(int, MOONCAKE_EVICT_MIRROR_BATCH);
+    MC_DEFINE_ENV_VAR(int, MOONCAKE_EVICT_MIRROR_QUEUE_LIMIT);
+    MC_DEFINE_ENV_VAR(int, MOONCAKE_EVICT_MIRROR_QUEUE_WAIT_MS);
+    MC_DEFINE_ENV_VAR(int, MOONCAKE_EVICT_MIRROR_FLUSH_THREADS);
+    MC_DEFINE_ENV_VAR(int, MOONCAKE_EVICT_MIRROR_LINGER_US);
+    // Number of batcher shards (and therefore Redis connections the
+    // eviction pipeline may use). Small values let a batch span many
+    // objects on one connection; capped by the store write pool.
+    MC_DEFINE_ENV_VAR(int, MOONCAKE_EVICT_MIRROR_ROUTES);
+};
+
 #undef MC_DEFINE_ENV_VAR
 
 }  // namespace mooncake

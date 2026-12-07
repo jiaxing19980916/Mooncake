@@ -191,6 +191,17 @@ class MasterMetricManager {
     void inc_meta_redis_del_fail(int64_t val = 1) {
         meta_redis_del_fail_total_.inc(val);
     }
+    // Batched eviction mirror (MOONCAKE_EVICT_MIRROR_MODE=batch).
+    // Backpressure: the batch queue stayed full for queue_wait_ms; the
+    // eviction round aborts and retries later. Nothing was mutated/freed.
+    void inc_evict_mirror_backpressure(int64_t val = 1) {
+        evict_mirror_backpressure_total_.inc(val);
+    }
+    // One successfully applied eviction mirror batch carrying `ops` mutations.
+    void inc_evict_mirror_batch(int64_t ops) {
+        evict_mirror_batch_total_.inc();
+        evict_mirror_batch_ops_total_.inc(ops);
+    }
     void inc_put_end_object_taken_over(int64_t val = 1) {
         put_end_object_taken_over_total_.inc(val);
     }
@@ -705,6 +716,9 @@ class MasterMetricManager {
     ylt::metric::counter_t meta_redis_submit_rejected_total_;
     ylt::metric::counter_t meta_redis_del_total_;
     ylt::metric::counter_t meta_redis_del_fail_total_;
+    ylt::metric::counter_t evict_mirror_backpressure_total_;
+    ylt::metric::counter_t evict_mirror_batch_total_;
+    ylt::metric::counter_t evict_mirror_batch_ops_total_;
     ylt::metric::counter_t put_end_object_taken_over_total_;
     ylt::metric::counter_t put_end_metadata_changed_total_;
     ylt::metric::counter_t put_revoke_requests_;

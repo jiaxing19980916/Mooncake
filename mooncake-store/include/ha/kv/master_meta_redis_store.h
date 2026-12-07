@@ -24,6 +24,12 @@ struct redisContext;
 
 namespace mooncake {
 
+namespace eviction {
+// Batched eviction-mirror mutation types, owned by the eviction batcher.
+enum class BatchOpResult : uint8_t;
+struct BatchMutation;
+}  // namespace eviction
+
 // Redis mirror of the master's object table + segment registry that rebuilds
 // in-memory metadata on leader failover (snapshot/oplog off). Driven by
 // MOONCAKE_ENABLE_REDIS_RECOVERY; kept strongly consistent via write-ahead
@@ -97,6 +103,17 @@ class MasterMetaRedisStore {
     // Returns true on success (or when disabled -> no-op), false on HDEL
     // failure, so unmount can retry while the segment is still in memory.
     tl::expected<bool, ErrorCode> DelSegment(std::string_view transport_endpoint);
+    // Number of write connections (route space). A batch must contain
+    // mutations for one route so it can be sent as a single pipeline on that
+    // connection.
+    size_t RouteCount() const;
+    // Apply mutations as one pipeline on the route's connection. Returns one
+    // result per mutation. A queue rejection is reported as
+    // unexpected(UNAVAILABLE_IN_CURRENT_STATUS) and a connection/append
+    // failure as unexpected(PERSISTENT_FAIL); in both cases nothing can be
+    // assumed written.
+    tl::expected<std::vector<eviction::BatchOpResult>, ErrorCode> ApplyBatch(
+        size_t route, const std::vector<eviction::BatchMutation>& mutations);
     // Generic hash write primitives routed by `route` (an object bucket or a
     // DFS shard index). The allocator ledger uses the same store instance as
     // the object mirror, so both share connections, queue policy and fence.
@@ -182,6 +199,9 @@ class MasterMetaRedisStore {
                               std::string_view tenant_id, std::string_view key,
                               std::string_view payload,
                               const std::vector<HSetCmd>& extra);
+    bool DoApplyBatch(ConnSlot& slot,
+                      const std::vector<eviction::BatchMutation>& mutations,
+                      std::vector<eviction::BatchOpResult>& results);
     tl::expected<std::vector<StandbyObjectEntry>, ErrorCode>
     RecoverObjectsConcurrent(int num_pshards);
     tl::expected<uint64_t, ErrorCode> RecoverOneObjectHash(

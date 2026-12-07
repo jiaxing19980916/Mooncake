@@ -38,6 +38,7 @@ set(MOONCAKE_STORE_MASTER_SOURCES
     client_session_event_dispatcher.cpp
     dynamic_replication_controller.cpp
     eviction/evictor.cpp
+    eviction/mirror_batcher.cpp
     eviction/offloading_reclaimer.cpp
     eviction/report_observers.cpp
     metadata/lease_eviction_index.cpp

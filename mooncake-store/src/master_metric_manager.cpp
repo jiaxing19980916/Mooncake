@@ -153,6 +153,15 @@ MasterMetricManager::MasterMetricManager()
       meta_redis_del_fail_total_(
           "master_meta_redis_del_fail_total",
           "Total object metadata mirror delete failures"),
+      evict_mirror_backpressure_total_(
+          "master_evict_mirror_backpressure_total",
+          "Eviction mirror batches rejected by a full batch queue"),
+      evict_mirror_batch_total_(
+          "master_evict_mirror_batch_total",
+          "Applied eviction mirror batches"),
+      evict_mirror_batch_ops_total_(
+          "master_evict_mirror_batch_ops_total",
+          "Object mutations carried by applied eviction mirror batches"),
       put_end_object_taken_over_total_(
           "master_put_end_object_taken_over_total",
           "PutEnd commits abandoned because another writer took the object over"),
@@ -2306,6 +2315,9 @@ std::string MasterMetricManager::serialize_metrics() {
     serialize_metric(meta_redis_submit_rejected_total_);
     serialize_metric(meta_redis_del_total_);
     serialize_metric(meta_redis_del_fail_total_);
+    serialize_metric(evict_mirror_backpressure_total_);
+    serialize_metric(evict_mirror_batch_total_);
+    serialize_metric(evict_mirror_batch_ops_total_);
     serialize_metric(put_end_object_taken_over_total_);
     serialize_metric(put_end_metadata_changed_total_);
     serialize_metric(put_revoke_requests_);

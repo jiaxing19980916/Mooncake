@@ -45,6 +45,7 @@
 #include "tenant/quota_policy.h"
 #include "types.h"
 #include "weight_store_manager.h"
+#include "eviction/mirror_batcher.h"
 #include "ha/kv/master_meta_redis_store.h"
 #include "master_config.h"
 #include "object_metadata.h"
@@ -2062,6 +2063,14 @@ class MasterService {
     // the client is declared gone and its seg:* mirror is pruned.
     int64_t meta_redis_stale_segment_grace_ms_{60000};
     std::unique_ptr<MasterMetaRedisStore> meta_redis_;
+    // Keys with a batch-mode eviction mirror mutation in flight. Their memory
+    // release waits for the flusher's completion; declared before the batcher
+    // so it outlives the completions run during batcher shutdown.
+    std::mutex evict_mirror_pending_mutex_;
+    std::unordered_set<std::string> evict_mirror_pending_;
+    // Optional batched eviction mirror (MOONCAKE_EVICT_MIRROR_MODE=batch).
+    // Null keeps the original per-object write-ahead path.
+    std::unique_ptr<eviction::MirrorBatcher> evict_mirror_batcher_;
     static constexpr size_t kMetaRedisBuckets = 1024;
 
     // Remote HTTP metadata server URL, used when the metadata server is
@@ -2395,6 +2404,26 @@ class MasterService {
         }
     };
     MirrorFingerprint FingerprintMetadata(const ObjectMetadata& metadata) const;
+
+    // Batch-mode eviction mirror, split in two because it may not hold the key
+    // lock across the Redis round trip. Prepare runs under the key lock: it
+    // enqueues the post-eviction mutation (compare-and-set against the state
+    // it judged) and returns false when the key already has one in flight.
+    // Complete runs on a flusher thread once the batch result is known: it
+    // re-locks the same publication, and only when the fingerprint still
+    // matches does it release the planned replicas and tear an emptied object
+    // down. A live writer's newer state always wins.
+    tl::expected<bool, ErrorCode> PrepareEvictionStateToRedis(
+        const TenantId& tenant_id, const std::string& key,
+        const ObjectMetadata& metadata,
+        const std::vector<Replica::Descriptor>& remaining,
+        const std::vector<ReplicaID>& release_ids, const route::ObjectRef& ref,
+        MirrorFingerprint fingerprint);
+    void CompleteDeferredEviction(
+        const TenantId& tenant_id, const std::string& key,
+        const route::ObjectRef& ref, MirrorFingerprint fingerprint,
+        std::vector<ReplicaID> release_ids,
+        eviction::BatchOpResult result);
 
     // PutEnd keeps the original single-lock path inline; with the Redis mirror
     // enabled it switches to the memory-first two-write path below.
