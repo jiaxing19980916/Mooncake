@@ -9342,6 +9342,26 @@ void MasterService::RunShardDfsEviction() {
     using CandidateIdentity = std::tuple<std::string, int, uint64_t>;
     std::set<CandidateIdentity> attempted;
 
+    // Batch mode: apply one round's object-mirror mutations as a few pipelined
+    // batches instead of one round trip per extent. The extent stays prepared
+    // until the round resolves, so a crash mid-round leaves at most an orphan
+    // ledger record, never an object that references a released extent.
+    const bool batch_mirror = meta_redis_ && meta_redis_->Enabled() &&
+                              evict_mirror_batcher_ != nullptr;
+    constexpr size_t kMirrorChunk = 1024;
+    // Bound one round's staged payloads (and therefore its pipeline size).
+    // Candidates past the cap keep their extent and are retried next round.
+    constexpr size_t kMaxStaged = 65536;
+
+    struct StagedMirror {
+        size_t index;
+        std::string key;
+        int shard_idx;
+        uint64_t offset;
+        MirrorFingerprint fingerprint;
+        eviction::BatchMutation mutation;
+    };
+
     while (true) {
         auto pending = shard_allocator_->PrepareEviction();
         if (pending.Empty()) return;
@@ -9350,6 +9370,7 @@ void MasterService::RunShardDfsEviction() {
         std::vector<bool> accepted(candidates.size(), false);
         std::vector<bool> considered(candidates.size(), false);
         bool saw_repeated_candidate = false;
+        std::vector<StagedMirror> staged;
 
         // Prepared allocator extents stay unavailable until
         // ResolvePreparedEviction(), so each candidate is validated and removed
@@ -9412,19 +9433,54 @@ void MasterService::RunShardDfsEviction() {
                     });
                 const bool managed_weight =
                     weight_manager_.IsManagedGroup(metadata.group_id);
-                accepted[i] = !managed_weight && !candidate_is_processing &&
-                              !accessor.InProcessing() &&
-                              !metadata.IsHardPinned() &&
-                              metadata.IsLeaseExpired(now) &&
-                              (!IsSoftPinActive(metadata, now) ||
-                               allow_evict_soft_pinned_objects_);
-                if (!accepted[i]) continue;
+                const bool candidate_ok =
+                    !managed_weight && !candidate_is_processing &&
+                    !accessor.InProcessing() && !metadata.IsHardPinned() &&
+                    metadata.IsLeaseExpired(now) &&
+                    (!IsSoftPinActive(metadata, now) ||
+                     allow_evict_soft_pinned_objects_);
+                if (!candidate_ok) continue;
+
+                if (batch_mirror) {
+                    if (staged.size() >= kMaxStaged) continue;
+                    // Stage the mirror write; the descriptor is erased after
+                    // Redis applied it, so memory never lags the mirror.
+                    const size_t bucket =
+                        MetaRedisBucket(tenant_id, candidate.key);
+                    eviction::BatchMutation mutation;
+                    mutation.hash_key = meta_redis_->ObjHashKey(bucket);
+                    mutation.field = MasterMetaRedisStore::EncodeField(
+                        tenant_id.value(), candidate.key);
+                    auto remaining = BuildRemainingReplicaDescriptors(
+                        metadata, [&](const Replica& replica) {
+                            return matches_candidate(replica, candidate) &&
+                                   !replica.is_processing();
+                        });
+                    mutation.value =
+                        SerializeMetadataForOpLogFromReplicaDescriptors(
+                            metadata, remaining);
+                    // A concurrent PutEnd that published a newer state makes
+                    // this eviction stale (live key wins).
+                    mutation.has_expect = true;
+                    auto committed = BuildRemainingReplicaDescriptors(
+                        metadata, [](const Replica&) { return false; });
+                    mutation.expect_value =
+                        SerializeMetadataForOpLogFromReplicaDescriptors(
+                            metadata, committed);
+                    staged.push_back(
+                        StagedMirror{i, candidate.key, candidate.shard_idx,
+                                     candidate.offset,
+                                     FingerprintMetadata(metadata),
+                                     std::move(mutation)});
+                    continue;
+                }
 
                 // Remove the replica from the object mirror before releasing
                 // the extent. The shard allocator HDELs oth:* outside its
                 // shard locks (see ResolvePreparedEviction), so a crash in
                 // between leaves at most an orphan oth record, never an
                 // object that references a released extent.
+                accepted[i] = true;
                 if (meta_redis_ && meta_redis_->Enabled()) {
                     auto remaining = BuildRemainingReplicaDescriptors(
                         metadata, [&](const Replica& replica) {
@@ -9451,6 +9507,92 @@ void MasterService::RunShardDfsEviction() {
                     if (!metadata.IsValid()) {
                         accessor.Erase();
                     }
+                }
+            }
+        }
+
+        if (batch_mirror && !staged.empty()) {
+            std::map<size_t, std::vector<size_t>> indexes_by_route;
+            for (size_t s = 0; s < staged.size(); ++s) {
+                const size_t bucket =
+                    MetaRedisBucket(tenant_id, staged[s].key);
+                indexes_by_route[evict_mirror_batcher_->RouteForBucket(bucket)]
+                    .push_back(s);
+            }
+            std::vector<eviction::BatchOpResult> results(
+                staged.size(), eviction::BatchOpResult::kFailed);
+            // Routes use distinct Redis connections, so the per-route pipelines
+            // run concurrently instead of one round trip after another.
+            std::vector<std::future<void>> applies;
+            applies.reserve(indexes_by_route.size());
+            for (auto& entry : indexes_by_route) {
+                const size_t route = entry.first;
+                const std::vector<size_t> indexes = entry.second;
+                applies.push_back(std::async(
+                    std::launch::async,
+                    [this, route, indexes, &staged, &results,
+                     kMirrorChunk] {
+                        for (size_t off = 0; off < indexes.size();
+                             off += kMirrorChunk) {
+                            const size_t n =
+                                std::min(kMirrorChunk, indexes.size() - off);
+                            std::vector<eviction::BatchMutation> mutations;
+                            mutations.reserve(n);
+                            for (size_t k = 0; k < n; ++k) {
+                                mutations.push_back(
+                                    staged[indexes[off + k]].mutation);
+                            }
+                            auto applied =
+                                meta_redis_->ApplyBatch(route, mutations);
+                            if (!applied) continue;
+                            for (size_t k = 0; k < n; ++k) {
+                                results[indexes[off + k]] = (*applied)[k];
+                            }
+                        }
+                    }));
+            }
+            for (auto& apply : applies) apply.get();
+
+            // Erase only what Redis accepted. A replica that changed while the
+            // batch was in flight keeps its memory and the mirror is resynced.
+            std::shared_lock<std::shared_mutex> snapshot_lock(
+                master_state_mutex_);
+            for (size_t s = 0; s < staged.size(); ++s) {
+                if (results[s] != eviction::BatchOpResult::kApplied) continue;
+                const auto& item = staged[s];
+                MetadataAccessorRW accessor(
+                    this, ObjectIdentity{tenant_id, item.key},
+                    MetadataAccessorRW::AsIs{});
+                if (!accessor.IsPublished()) {
+                    accepted[item.index] = true;
+                    continue;
+                }
+                auto& metadata = accessor.Get();
+                const auto matches = [&item](const Replica& replica) {
+                    return replica.is_dfs_replica() &&
+                           replica.get_dfs_descriptor().shard_idx ==
+                               item.shard_idx &&
+                           replica.get_dfs_descriptor().offset == item.offset;
+                };
+                if (!metadata.HasReplica(matches)) {
+                    accepted[item.index] = true;
+                    continue;
+                }
+                if (FingerprintMetadata(metadata) != item.fingerprint) {
+                    auto resynced =
+                        MirrorObjectToRedis(tenant_id, item.key, metadata);
+                    if (!resynced) {
+                        LOG_EVERY_N(WARNING, 1000)
+                            << "DFS eviction mirror resync failed for key="
+                            << item.key << ", err="
+                            << static_cast<int>(resynced.error());
+                    }
+                    continue;
+                }
+                const size_t erased = metadata.EraseReplicas(matches);
+                accepted[item.index] = erased > 0;
+                if (erased > 0 && !metadata.IsValid()) {
+                    accessor.Erase();
                 }
             }
         }

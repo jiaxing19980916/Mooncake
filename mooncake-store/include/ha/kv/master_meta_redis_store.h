@@ -122,6 +122,13 @@ class MasterMetaRedisStore {
                                        std::string_view value);
     tl::expected<bool, ErrorCode> HDel(size_t route, std::string_view hash_key,
                                        std::string_view field);
+    // Delete many fields of one hash with a single fenced command. Used by DFS
+    // eviction to retire a whole round's shard ledger records in one round
+    // trip per shard instead of one per extent. Returns true on success (or
+    // when disabled); false on a Redis error or a stale leader fence.
+    tl::expected<bool, ErrorCode> HDelFields(
+        size_t route, std::string_view hash_key,
+        const std::vector<std::string>& fields);
     // Key namespace (= cluster id) and connection string; the allocator's
     // startup restore scan uses the same store settings.
     const std::string& Namespace() const { return config_.ns; }

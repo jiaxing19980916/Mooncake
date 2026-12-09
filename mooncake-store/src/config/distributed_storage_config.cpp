@@ -201,6 +201,9 @@ DistributedStorageConfig DistributedStorageConfig::FromEnvironment() {
     config.eviction_check_interval = std::chrono::seconds(Environ::ReadOr(
         Variables::MOONCAKE_DFS_EVICTION_CHECK_INTERVAL,
         static_cast<int>(config.eviction_check_interval.count())));
+    config.max_evict_candidates = static_cast<size_t>(std::max(
+        1, Environ::ReadOr(Variables::MOONCAKE_DFS_EVICTION_MAX_CANDIDATES,
+                           static_cast<int>(config.max_evict_candidates))));
     return config;
 }
 
@@ -220,6 +223,7 @@ std::string DistributedStorageConfig::FormatStr() const {
         << ", deferred_free_seconds=" << deferred_free_duration.count()
         << ", eviction_check_interval_seconds="
         << eviction_check_interval.count()
+        << ", max_evict_candidates=" << max_evict_candidates
         << ", object_storage_config_path=" << object_storage_config_path;
     return oss.str();
 }

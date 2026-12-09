@@ -160,6 +160,10 @@ struct DistributedStorageEnvironmentVariables {
     MC_DEFINE_ENV_VAR(double, MOONCAKE_DFS_EVICTION_LOW_WATERMARK);
     MC_DEFINE_ENV_VAR(int, MOONCAKE_DFS_DEFERRED_FREE_SECONDS);
     MC_DEFINE_ENV_VAR(int, MOONCAKE_DFS_EVICTION_CHECK_INTERVAL);
+    // Upper bound on the extents one eviction round prepares. A round resolves
+    // (frees) everything it prepared in one batch, so an unbounded round both
+    // stalls frees and churns the LRU; the round is chunked by this limit.
+    MC_DEFINE_ENV_VAR(int, MOONCAKE_DFS_EVICTION_MAX_CANDIDATES);
 };
 
 struct KvcsEnvironmentVariables {

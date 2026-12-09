@@ -58,6 +58,17 @@ redis.call('HDEL', KEYS[1], ARGV[2])
 return 1
 )lua";
 
+// Multi-field fenced delete. Retires a whole DFS eviction round's ledger
+// records with one command per shard hash instead of one round trip per
+// extent: ARGV[1] is the epoch, ARGV[2..] the fields. Returns -1 on fence
+// mismatch, otherwise the number of deleted fields.
+inline constexpr const char* kFencedHDelFieldsScript = R"lua(
+if redis.call('HGET', KEYS[1], '__mc_epoch') ~= ARGV[1] then return -1 end
+local n = 0
+for i = 2, #ARGV do n = n + redis.call('HDEL', KEYS[1], ARGV[i]) end
+return n
+)lua";
+
 // Monotonic stamp: never lowers an epoch already written by a newer leader.
 inline constexpr const char* kStampEpochScript = R"lua(
 local cur = tonumber(redis.call('HGET', KEYS[1], '__mc_epoch') or '0')

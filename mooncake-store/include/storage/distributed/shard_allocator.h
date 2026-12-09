@@ -239,6 +239,10 @@ class ShardAllocator final : public DfsAllocatorInterface {
     double eviction_low_watermark_ = 0.7;
     std::chrono::seconds deferred_free_duration_{30};
     std::chrono::seconds eviction_check_interval_{5};
+    // Bound on the extents one PrepareEviction() round prepares; the round is
+    // resolved as one batch, so this bounds both the free latency and the
+    // metadata churn of an insufficiently cold LRU.
+    size_t max_evict_candidates_ = 65536;
     std::atomic<bool> initialized_{false};
     std::array<std::mutex, kNumKeyStripes> key_stripes_;
 

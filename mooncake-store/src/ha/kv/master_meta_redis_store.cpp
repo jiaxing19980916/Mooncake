@@ -705,6 +705,63 @@ tl::expected<bool, ErrorCode> MasterMetaRedisStore::HDel(
     });
 }
 
+tl::expected<bool, ErrorCode> MasterMetaRedisStore::HDelFields(
+    size_t route, std::string_view hash_key,
+    const std::vector<std::string>& fields) {
+    if (!Enabled() || fields.empty()) return true;
+    ConnSlot& slot = SlotForBucket(route);
+    std::string owned_key(hash_key);
+    return Submit(slot, [this, hash_key = std::move(owned_key),
+                         fields](ConnSlot& s) {
+        if (!EnsureConnectedLocked(s)) return false;
+        const std::string epoch = std::to_string(fence_epoch_);
+        static const char kEval[] = "EVAL";
+        static const char kOne[] = "1";
+        std::vector<const char*> argv = {
+            kEval, ha::common::redis::kFencedHDelFieldsScript, kOne,
+            hash_key.data(), epoch.data()};
+        std::vector<size_t> argvlen = {
+            sizeof(kEval) - 1,
+            std::strlen(ha::common::redis::kFencedHDelFieldsScript),
+            sizeof(kOne) - 1, hash_key.size(), epoch.size()};
+        argv.reserve(argv.size() + fields.size());
+        argvlen.reserve(argvlen.size() + fields.size());
+        for (const auto& field : fields) {
+            argv.push_back(field.data());
+            argvlen.push_back(field.size());
+        }
+        if (redisAppendCommandArgv(s.ctx.get(), static_cast<int>(argv.size()),
+                                   argv.data(), argvlen.data()) != REDIS_OK) {
+            s.ctx.reset();
+            return false;
+        }
+        redisReply* reply = nullptr;
+        if (redisGetReply(s.ctx.get(), reinterpret_cast<void**>(&reply)) !=
+                REDIS_OK ||
+            reply == nullptr) {
+            if (reply != nullptr) freeReplyObject(reply);
+            s.ctx.reset();
+            return false;
+        }
+        if (reply->type == REDIS_REPLY_INTEGER && reply->integer == -1) {
+            fence_lost_.store(true, std::memory_order_relaxed);
+            LOG(ERROR) << "MetaRedis leader fence lost (HDEL fields), key="
+                       << hash_key;
+            freeReplyObject(reply);
+            return false;
+        }
+        if (reply->type == REDIS_REPLY_ERROR) {
+            LOG(ERROR) << "MetaRedis HDEL fields failed, key=" << hash_key
+                       << ", dropping connection for reconnect";
+            freeReplyObject(reply);
+            s.ctx.reset();
+            return false;
+        }
+        freeReplyObject(reply);
+        return true;
+    });
+}
+
 // ---- read side (leader promotion) ------------------------------------------
 
 tl::expected<std::vector<StandbyObjectEntry>, ErrorCode>

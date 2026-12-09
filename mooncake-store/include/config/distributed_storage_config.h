@@ -22,6 +22,8 @@ struct DistributedStorageConfig {
     double eviction_low_watermark = 0.7;
     std::chrono::seconds deferred_free_duration{30};
     std::chrono::seconds eviction_check_interval{5};
+    // Extents prepared per DFS eviction round (see the env var doc).
+    size_t max_evict_candidates = 65536;
     std::string object_storage_config_path;
 
     // Parallelism of the startup ledger restore scan (0/1 = sequential).

@@ -72,6 +72,7 @@ tl::expected<void, ErrorCode> ShardAllocator::Init(
     eviction_low_watermark_ = config.eviction_low_watermark;
     deferred_free_duration_ = config.deferred_free_duration;
     eviction_check_interval_ = config.eviction_check_interval;
+    max_evict_candidates_ = config.max_evict_candidates;
 
     if (meta_redis_ != nullptr) {
         redis_enabled_ = meta_redis_->Enabled();
@@ -537,6 +538,7 @@ ShardAllocator::PendingEviction ShardAllocator::PrepareEviction() {
 
     const auto* shards = shards_.load(std::memory_order_acquire);
     for (size_t i = 0; i < shards->size(); ++i) {
+        if (pending.prepared_.size() >= max_evict_candidates_) break;
         auto& shard = *(*shards)[i];
         {
             std::unique_lock handle_lock(shard.handle_mutex);
@@ -643,17 +645,31 @@ void ShardAllocator::ResolvePreparedEviction(
             }
             hdel_indexes.push_back(i);
         }
+        // One multi-field HDEL per shard hash: a round can retire thousands of
+        // extents, and a per-extent round trip would bound eviction at 1/RTT.
+        std::map<int, std::vector<size_t>> indexes_by_shard;
         for (const size_t i : hdel_indexes) {
-            const auto& prepared = pending.prepared_[i];
-            auto hdel_result = RedisRemoveAlloc(prepared.candidate.shard_idx,
-                                                prepared.candidate.offset);
+            indexes_by_shard[pending.prepared_[i].candidate.shard_idx]
+                .push_back(i);
+        }
+        for (const auto& entry : indexes_by_shard) {
+            const int shard_idx = entry.first;
+            const std::vector<size_t>& indexes = entry.second;
+            std::vector<std::string> fields;
+            fields.reserve(indexes.size());
+            for (const size_t i : indexes) {
+                fields.push_back(
+                    std::to_string(pending.prepared_[i].candidate.offset));
+            }
+            auto hdel_result = meta_redis_->HDelFields(
+                static_cast<size_t>(shard_idx), ShardHashKey(shard_idx),
+                fields);
             if (!hdel_result || !hdel_result.value()) {
-                LOG(ERROR) << "DFS eviction: Redis HDEL failed, keeping extent, "
-                           << "shard=" << prepared.candidate.shard_idx
-                           << ", offset=" << prepared.candidate.offset;
+                LOG(ERROR) << "DFS eviction: Redis HDEL failed, keeping "
+                           << indexes.size() << " extents, shard=" << shard_idx;
                 continue;
             }
-            hdel_ok[i] = true;
+            for (const size_t i : indexes) hdel_ok[i] = true;
         }
     }
 
@@ -795,7 +811,7 @@ void ShardAllocator::PrepareEvictionFromShard(ShardState& shard, int shard_idx,
         return;
     }
 
-    while (true) {
+    while (pending.prepared_.size() < max_evict_candidates_) {
         if (shard.lru_list.empty()) break;
         auto lru_it = std::prev(shard.lru_list.end());
         const std::string evict_key = lru_it->first;
